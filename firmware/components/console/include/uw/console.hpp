@@ -1,0 +1,21 @@
+#pragma once
+#include "uw/core.hpp"
+namespace uw {
+enum class CommandType { help, status, start, stop, erase, dump, zero, sensors, flash_test, invalid };
+struct Command {
+    CommandType type{CommandType::invalid};
+    std::uint32_t address{}, size{};
+};
+Command parse_command(const char *line);
+class LineReader {
+public:
+    // Overlong lines are discarded entirely, never parsed as a truncated command.
+    bool feed(char c);
+    const char *line() const { return text_.data(); }
+
+private:
+    std::array<char, 96> text_{};
+    std::size_t size_{};
+    bool discard_{};
+};
+} // namespace uw

@@ -1,0 +1,243 @@
+#include "fakes.hpp"
+#include "uw/bmi088.hpp"
+#include "uw/ms5837.hpp"
+#include "uw/recording.hpp"
+#include "uw/w25q256.hpp"
+#include "uw/console.hpp"
+#include <cstdio>
+#include <cstdlib>
+#include <cmath>
+#define CHECK(x)                                                                                             \
+    do {                                                                                                     \
+        if (!(x)) {                                                                                          \
+            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x);                                \
+            std::exit(1);                                                                                    \
+        }                                                                                                    \
+    } while (0)
+namespace {
+unsigned tests{};
+void pass(const char *name) {
+    std::printf("PASS %s\n", name);
+    ++tests;
+}
+void drain(uw::Recorder &recorder, FakeClock &clock) {
+    for (unsigned i = 0; i < 1000 && recorder.busy(); ++i) {
+        clock.now += 2500;
+        CHECK(uw::good(recorder.poll()));
+    }
+    CHECK(!recorder.busy());
+}
+void test_core() {
+    const auto *text = reinterpret_cast<const std::uint8_t *>("123456789");
+    CHECK(uw::crc32(text, 9) == 0xcbf43926);
+    CHECK(uw::due(0x10, 0xfffffff0));
+    CHECK(!uw::due(0xfffffff0, 0x10));
+    uw::Ring<int, 3> ring;
+    int v{};
+    CHECK(ring.push(1) && ring.push(2) && ring.push(3) && !ring.push(4));
+    CHECK(ring.pop(v) && v == 1);
+    CHECK(ring.push(4));
+    CHECK(ring.pop(v) && v == 2);
+    CHECK(ring.pop(v) && v == 3);
+    CHECK(ring.pop(v) && v == 4);
+    CHECK(!ring.pop(v));
+    uw::AxisMap map{{-2, 1, 3}};
+    CHECK(map.valid());
+    const auto out = map.apply({1, 2, 3});
+    CHECK(out.x == -2 && out.y == 1 && out.z == 3);
+    CHECK(!uw::AxisMap({{1, 1, 3}}).valid());
+    pass("CRC32, ring overflow/wrap, timer wrap, explicit axis transform");
+}
+void test_pressure() {
+    std::array<std::uint16_t, 8> c{0, 32768, 16384, 16000, 12000, 30000, 28000, 0};
+    uw::PressureSample out;
+    CHECK(uw::good(uw::Ms5837::compensate(c, 4194304, 7680000, out)));
+    CHECK(out.temperature_centi_c == 2000);
+    CHECK(out.pressure_pa == 1310720);
+    CHECK(std::fabs(uw::Ms5837::depth_m(111103, 101325) - 1.f) < 0.001f);
+    CHECK(uw::Ms5837::compensate(c, 0, 7680000, out) == uw::Status::invalid);
+    // Independent floating-point reference exercises both cold correction branches.
+    for (auto d2 : {6500000u, 7500000u, 8500000u}) {
+        CHECK(uw::good(uw::Ms5837::compensate(c, 4194304, d2, out)));
+        const long double dt = static_cast<long double>(d2) - c[5] * 256.L;
+        const auto temp = 2000.L + dt * c[6] / 8388608.L;
+        long double ti{}, oi{}, si{};
+        const auto delta = temp - 2000;
+        if (temp < 2000) {
+            ti = 3 * dt * dt / 8589934592.L;
+            oi = 3 * delta * delta / 2;
+            si = 5 * delta * delta / 8;
+            if (temp < -1500) {
+                oi += 7 * (temp + 1500) * (temp + 1500);
+                si += 4 * (temp + 1500) * (temp + 1500);
+            }
+        } else {
+            ti = 2 * dt * dt / 137438953472.L;
+            oi = delta * delta / 16;
+        }
+        const auto sens = c[1] * 32768.L + c[3] * dt / 256 - si;
+        const auto off = c[2] * 65536.L + c[4] * dt / 128 - oi;
+        const auto pa = (4194304.L * sens / 2097152 - off) / 8192 * 10;
+        CHECK(std::fabs(pa - out.pressure_pa) < 100);
+        CHECK(std::fabs(temp - ti - out.temperature_centi_c) < 2);
+    }
+    const auto crc = uw::Ms5837::crc4(c);
+    c[0] |= crc << 12;
+    CHECK(uw::Ms5837::crc4(c) == (c[0] >> 12));
+    c[1] ^= 1;
+    CHECK(uw::Ms5837::crc4(c) != (c[0] >> 12));
+    pass("30BA units/temperature compensation, CRC4 corruption, depth");
+}
+void test_flash() {
+    FakeClock clock;
+    FakeSpi spi;
+    uw::W25q256 flash(spi, clock);
+    CHECK(uw::good(flash.initialize()));
+    std::array<std::uint8_t, 256> data{};
+    CHECK(uw::good(flash.read(0x01020304, data.data(), 4)));
+    CHECK(spi.transactions.back()[0] == 0x13);
+    CHECK(spi.transactions.back()[1] == 1 && spi.transactions.back()[2] == 2 &&
+          spi.transactions.back()[3] == 3 && spi.transactions.back()[4] == 4);
+    CHECK(uw::good(flash.program(0x01020000, data.data(), 256)));
+    CHECK(spi.transactions.back()[0] == 0x12 && spi.transactions.back().size() == 261);
+    CHECK(flash.program(255, data.data(), 2) == uw::Status::invalid);
+    CHECK(flash.read(uw::W25q256::bytes - 1, data.data(), 2) == uw::Status::invalid);
+    CHECK(flash.erase_sector(1) == uw::Status::invalid);
+    CHECK(uw::good(flash.erase_sector(0x01000000)));
+    CHECK(spi.transactions.back()[0] == 0x21);
+    spi.busy = true;
+    CHECK(flash.program(0, data.data(), 1) == uw::Status::busy);
+    pass("Flash four-byte opcodes/address, page/capacity boundaries, busy");
+}
+void test_bmi_protocol() {
+    FakeClock clock;
+    FakeSpi acc, gyro;
+    gyro.id = 0x0f;
+    uw::Bmi088 imu(acc, gyro, clock);
+    CHECK(uw::good(imu.initialize()));
+    uw::Vec3i v{};
+    CHECK(uw::good(imu.acceleration(v)));
+    CHECK(acc.transactions.back().size() == 8);
+    CHECK(uw::good(imu.angular_velocity(v)));
+    CHECK(gyro.transactions.back().size() == 7);
+    acc.id = 0;
+    CHECK(imu.initialize() == uw::Status::wrong_device);
+    acc.fail = true;
+    CHECK(imu.acceleration(v) == uw::Status::io);
+    pass("BMI088 separate CS protocol, acceleration dummy byte, bad-ID/I/O paths");
+}
+void test_pages() {
+    uw::Page p;
+    p.initialize(1, 10, 2);
+    p.seal(0, 0);
+    CHECK(p.valid());
+    p.bytes[20] ^= 1;
+    CHECK(!p.valid());
+    p.bytes.fill(0xff);
+    CHECK(p.erased());
+    const auto r = uw::Record::vector(uw::RecordType::gyro, 0x01020304, {-1, 2, -32768});
+    CHECK(uw::get32(r.bytes.data() + 2) == 0x01020304 && uw::le_i16(r.bytes.data() + 6) == -1 &&
+          uw::le_i16(r.bytes.data() + 10) == -32768);
+    pass("Explicit record endian format and page CRC/torn-page rejection");
+}
+void test_recorder() {
+    FakeClock clock;
+    FakeNor nor(clock);
+    uw::Recorder recorder(nor, clock, nor.capacity());
+    CHECK(uw::good(recorder.recover()));
+    const std::uint8_t meta[]{1, 2, 3};
+    CHECK(uw::good(recorder.start(meta, 3)));
+    for (unsigned i = 0; i < 100; ++i)
+        CHECK(recorder.append(uw::Record::vector(uw::RecordType::acceleration, i * 625, {1, 2, 3})));
+    recorder.stop();
+    drain(recorder, clock);
+    CHECK(recorder.committed_records() == 100);
+    CHECK(recorder.end_address() == 8 * 256);
+    uw::Recorder restarted(nor, clock, nor.capacity());
+    CHECK(uw::good(restarted.recover()));
+    CHECK(restarted.end_address() == recorder.end_address() && restarted.session() == 1);
+    CHECK(uw::good(restarted.start(meta, 3)));
+    restarted.stop();
+    drain(restarted, clock);
+    CHECK(restarted.session() == 2);
+    pass("Async append, stop/drain, readback verification, reboot without erase");
+}
+void test_powerloss() {
+    FakeClock clock;
+    FakeNor nor(clock);
+    uw::Recorder first(nor, clock, nor.capacity());
+    CHECK(uw::good(first.recover()));
+    CHECK(uw::good(first.start(nullptr, 0)));
+    clock.now += 3000;
+    CHECK(uw::good(first.poll()));
+    // Simulate torn data page after a completely written session header.
+    nor.bytes[256] = 'U';
+    nor.bytes[257] = 'W';
+    const auto snapshot = nor.bytes;
+    uw::Recorder next(nor, clock, nor.capacity());
+    CHECK(uw::good(next.recover()));
+    CHECK(next.end_address() == 4096);
+    CHECK(nor.bytes == snapshot);
+    CHECK(uw::good(next.start(nullptr, 0)));
+    next.stop();
+    drain(next, clock);
+    CHECK(nor.bytes[256] == 'U'); // Never overwrite the torn sector.
+    pass("Power-loss recovery quarantines dirty sector, preserves existing bytes");
+}
+void test_failures() {
+    FakeClock clock;
+    FakeNor nor(clock);
+    uw::Recorder r(nor, clock, nor.capacity());
+    CHECK(uw::good(r.recover()));
+    nor.corrupt_next = true;
+    CHECK(uw::good(r.start(nullptr, 0)));
+    clock.now += 3000;
+    CHECK(r.poll() == uw::Status::corrupt);
+    CHECK(!r.active());
+    FakeNor nor2(clock);
+    uw::Recorder r2(nor2, clock, nor2.capacity());
+    CHECK(uw::good(r2.recover()));
+    CHECK(uw::good(r2.start(nullptr, 0)));
+    nor2.never_ready = true;
+    clock.now += 20001;
+    CHECK(r2.poll() == uw::Status::timeout);
+    FakeNor nor3(clock);
+    uw::Recorder r3(nor3, clock, nor3.capacity());
+    CHECK(uw::good(r3.recover()));
+    CHECK(uw::good(r3.start(nullptr, 0)));
+    for (unsigned i = 0; i < 1024; ++i)
+        CHECK(r3.append({}));
+    CHECK(!r3.append({}) && r3.dropped() == 1);
+    pass("Readback corruption, operation timeout, bounded queue overflow");
+}
+void test_console() {
+    CHECK(uw::parse_command("erase YES").type == uw::CommandType::erase);
+    CHECK(uw::parse_command("erase").type == uw::CommandType::invalid);
+    CHECK(uw::parse_command("dump 0x1000000 256").address == 0x1000000);
+    CHECK(uw::parse_command("dump 4294967296 1").type == uw::CommandType::invalid);
+    CHECK(uw::parse_command("dump 1 2 junk").type == uw::CommandType::invalid);
+    uw::LineReader lines;
+    for (unsigned i = 0; i < 100; ++i)
+        CHECK(!lines.feed('a'));
+    CHECK(!lines.feed('\n'));
+    for (auto c : {'s', 't', 'o', 'p'})
+        CHECK(!lines.feed(c));
+    CHECK(lines.feed('\n') && std::strcmp(lines.line(), "stop") == 0);
+    pass("Command validation, numeric overflow, overlong-line rejection");
+}
+} // namespace
+unsigned extra_sensor_tests();
+int main() {
+    test_core();
+    test_pressure();
+    test_flash();
+    test_bmi_protocol();
+    test_pages();
+    test_recorder();
+    test_powerloss();
+    test_failures();
+    test_console();
+    tests += extra_sensor_tests();
+    std::printf("%u test groups passed\n", tests);
+    return 0;
+}

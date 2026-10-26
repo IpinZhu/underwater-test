@@ -1,0 +1,332 @@
+#include "application.hpp"
+#include "config.hpp"
+#include <cstdio>
+namespace uw {
+void Application::report() {
+    char out[384]{};
+    const auto e = board::edges();
+    std::snprintf(
+        out, sizeof(out),
+        "state=%s session=%lu end=%lu committed=%lu queued=%lu dropped=%lu fifo_loss=%lu io_errors=%lu "
+        "acc=%lu gyro=%lu mag=%lu irq_acc=%lu irq_gyro=%lu supply_mv=%u error=%u\r\n",
+        erasing_             ? "erasing"
+        : recorder_.active() ? "recording/draining"
+                             : "idle",
+        static_cast<unsigned long>(recorder_.session()), static_cast<unsigned long>(recorder_.end_address()),
+        static_cast<unsigned long>(recorder_.committed_records()),
+        static_cast<unsigned long>(recorder_.queued()), static_cast<unsigned long>(recorder_.dropped()),
+        static_cast<unsigned long>(fifo_losses_), static_cast<unsigned long>(io_errors_),
+        static_cast<unsigned long>(acc_samples_), static_cast<unsigned long>(gyr_samples_),
+        static_cast<unsigned long>(mag_samples_), static_cast<unsigned long>(e.accel_count),
+        static_cast<unsigned long>(e.gyro_count), board::supply_mv(), unsigned(recorder_.error()));
+    text(out);
+}
+void Application::start() {
+#ifdef UW_HARDWARE_TEST
+    text("ERR hardware-test build cannot record\r\n");
+    return;
+#endif
+    if (erasing_ || dump_left_ || recorder_.busy()) {
+        text("ERR busy\r\n");
+        return;
+    }
+    if (!good(imu_status_) || !good(mag_status_) || !good(pressure_status_) || !good(flash_status_)) {
+        text("ERR sensor/storage initialization; use sensors\r\n");
+        return;
+    }
+    if (board::supply_mv() < 3200) {
+        text("ERR supply below 3200mV\r\n");
+        return;
+    }
+    session_start_ = clock_.micros();
+    const auto s = imu_.reset_fifos();
+    if (!good(s)) {
+        text("ERR FIFO reset\r\n");
+        return;
+    }
+    // Metadata v1: ODRs, ranges, divider, native-axis declaration, MS5837 PROM and session origin.
+    std::uint8_t metadata[64]{};
+    std::memcpy(metadata, "UWCFG001", 8);
+    put16(metadata + 8, 1600);
+    put16(metadata + 10, 1000);
+    put16(metadata + 12, 100);
+    put16(metadata + 14, 50);
+    put16(metadata + 16, 24);
+    put16(metadata + 18, 2000);
+    put32(metadata + 20, surface_pa_);
+    put32(metadata + 24, session_start_);
+    const auto &c = pressure_.coefficients();
+    for (unsigned i = 0; i < 8; ++i)
+        put16(metadata + 28 + 2 * i, c[i]);
+    metadata[44] = 0;           // 0 = unverified/native axes, never silently assert a board transform.
+    put32(metadata + 48, 2000); // nominal voltage divider ratio in permille
+    if (!good(recorder_.start(metadata, sizeof(metadata)))) {
+        text("ERR recorder start; inspect status\r\n");
+        return;
+    }
+    acc_samples_ = gyr_samples_ = mag_samples_ = fifo_losses_ = io_errors_ = 0;
+    next_fifo_ = next_mag_ = next_voltage_ = clock_.micros();
+    fault_reported_ = false;
+    recording_was_active_ = true;
+    text("OK recording; send stop and wait for STOPPED before applying magnet\r\n");
+}
+void Application::command(const Command &cmd) {
+    if (dump_left_)
+        return; // Do not interleave text with binary stream.
+    switch (cmd.type) {
+    case CommandType::help:
+        text("help | status | sensors | zero | start | stop | dump <address> <bytes> | erase YES | "
+             "flash_test YES\r\n");
+        break;
+    case CommandType::status:
+        report();
+        break;
+    case CommandType::start:
+        start();
+        break;
+    case CommandType::stop:
+        recorder_.stop();
+        text("OK stopping; wait for STOPPED\r\n");
+        break;
+    case CommandType::zero:
+        if (recorder_.active() || !have_pressure_)
+            text("ERR zero requires idle and a fresh pressure sample\r\n");
+        else {
+            surface_pa_ = pressure_sample_.pressure_pa;
+            text("OK surface pressure set\r\n");
+        }
+        break;
+    case CommandType::sensors: {
+        char out[256]{};
+        Vec3i a{}, g{}, m{};
+        bool fresh{};
+        const auto as = imu_.acceleration(a), gs = imu_.angular_velocity(g);
+        const auto ms = mag_.sample(m, fresh);
+        std::snprintf(out, sizeof(out),
+                      "init imu=%u mag=%u pressure=%u flash=%u; read=%u/%u/%u acc=%d,%d,%d gyro=%d,%d,%d "
+                      "mag=%d,%d,%d fresh=%u pressure_pa=%ld temp_centi=%ld\r\n",
+                      unsigned(imu_status_), unsigned(mag_status_), unsigned(pressure_status_),
+                      unsigned(flash_status_), unsigned(as), unsigned(gs), unsigned(ms), a.x, a.y, a.z, g.x,
+                      g.y, g.z, m.x, m.y, m.z, unsigned(fresh),
+                      static_cast<long>(pressure_sample_.pressure_pa),
+                      static_cast<long>(pressure_sample_.temperature_centi_c));
+        text(out);
+        break;
+    }
+    case CommandType::erase:
+        if (recorder_.busy() || erasing_ || !good(flash_status_)) {
+            text("ERR busy/not ready\r\n");
+            break;
+        }
+        if (!good(flash_.erase_all())) {
+            text("ERR erase command\r\n");
+            break;
+        }
+        erasing_ = true;
+        erase_deadline_ = clock_.micros() + 600000000u;
+        text("ERASING all Flash, including old experiments; keep power connected\r\n");
+        break;
+    case CommandType::dump:
+        if (recorder_.busy() || erasing_ || !good(flash_status_) || cmd.address >= config::test_sector ||
+            cmd.size > config::test_sector - cmd.address) {
+            text("ERR dump range/busy\r\n");
+            break;
+        }
+        {
+            char out[64]{};
+            std::snprintf(out, sizeof(out), "UWDUMP %lu %lu\r\n", static_cast<unsigned long>(cmd.address),
+                          static_cast<unsigned long>(cmd.size));
+            text(out);
+            dump_address_ = cmd.address;
+            dump_left_ = cmd.size;
+        }
+        break;
+    case CommandType::flash_test:
+        if (recorder_.busy() || erasing_ || !good(flash_status_))
+            text("ERR busy/not ready\r\n");
+        else
+            flash_test();
+        break;
+    default:
+        text("ERR unknown command; use help\r\n");
+        break;
+    }
+}
+void Application::sample(std::uint32_t now) {
+    if (!erasing_ && good(pressure_status_)) {
+        bool fresh{};
+        const auto s = pressure_.poll(pressure_sample_, fresh);
+        if (!good(s))
+            ++io_errors_;
+        if (fresh) {
+            have_pressure_ = true;
+            if (recorder_.active())
+                recorder_.append(Record::pressure(pressure_sample_.timestamp_us - session_start_,
+                                                  pressure_sample_.d1, pressure_sample_.d2));
+        }
+    }
+    if (!recorder_.active())
+        return;
+    if (now - session_start_ >= config::recording_limit_us)
+        recorder_.stop();
+    if (due(now, next_fifo_)) {
+        next_fifo_ = now + config::fifo_poll_us;
+        FifoBatch batch;
+        auto s = imu_.accel_fifo(batch);
+        auto e = board::edges();
+        if (!good(s))
+            ++io_errors_;
+        else {
+            fifo_losses_ += batch.lost;
+            const auto anchor = e.accel_count ? e.accel_time : now;
+            for (unsigned i = 0; i < batch.count; ++i) {
+                const auto t = anchor - (batch.remaining + batch.count - 1 - i) * 625u;
+                recorder_.append(Record::vector(RecordType::acceleration, t - session_start_,
+                                                batch.samples[i],
+                                                native_axes | estimated_time | (batch.lost ? overflow : 0)));
+                ++acc_samples_;
+            }
+        }
+        s = imu_.gyro_fifo(batch);
+        e = board::edges();
+        if (!good(s))
+            ++io_errors_;
+        else {
+            fifo_losses_ += batch.lost;
+            const auto anchor = e.gyro_count ? e.gyro_time : now;
+            for (unsigned i = 0; i < batch.count; ++i) {
+                const auto t = anchor - (batch.remaining + batch.count - 1 - i) * 1000u;
+                recorder_.append(Record::vector(RecordType::gyro, t - session_start_, batch.samples[i],
+                                                native_axes | estimated_time | (batch.lost ? overflow : 0)));
+                ++gyr_samples_;
+            }
+        }
+    }
+    if (due(now, next_mag_)) {
+        next_mag_ = now + 10000;
+        Vec3i v{};
+        bool fresh{};
+        const auto s = mag_.sample(v, fresh);
+        if (!good(s))
+            ++io_errors_;
+        if (fresh) {
+            recorder_.append(Record::vector(RecordType::magnetic, clock_.micros() - session_start_, v,
+                                            native_axes | estimated_time));
+            ++mag_samples_;
+        }
+    }
+    if (due(now, next_voltage_)) {
+        next_voltage_ = now + 1000000;
+        const auto mv = board::supply_mv();
+        recorder_.append(Record::vector(RecordType::voltage, now - session_start_,
+                                        {static_cast<std::int16_t>(mv), 0, 0}, 0));
+        recorder_.append(Record::vector(
+            RecordType::diagnostics, now - session_start_,
+            {static_cast<std::int16_t>(fifo_losses_ > 32767 ? 32767 : fifo_losses_),
+             static_cast<std::int16_t>(io_errors_ > 32767 ? 32767 : io_errors_),
+             static_cast<std::int16_t>(recorder_.dropped() > 32767 ? 32767 : recorder_.dropped())},
+            0));
+        if (mv && mv < 3200)
+            recorder_.stop();
+    }
+}
+void Application::background() {
+    if (erasing_) {
+        bool idle{};
+        const auto s = flash_.ready(idle);
+        if (!good(s) || due(clock_.micros(), erase_deadline_)) {
+            erasing_ = false;
+            flash_status_ = Status::timeout;
+            text("ERR erase failed/timed out\r\n");
+        } else if (idle) {
+            erasing_ = false;
+            flash_status_ = recorder_.recover();
+            text("ERASED\r\n");
+        }
+        return;
+    }
+    if (dump_left_ && serial_.available() >= 256) {
+        std::uint8_t data[256]{};
+        const auto n = dump_left_ > 256 ? 256 : dump_left_;
+        const auto s = flash_.read(dump_address_, data, n);
+        if (!good(s)) {
+            dump_left_ = 0;
+            return;
+        } // Receiver detects a short/CRC-failed stream.
+        if (serial_.write(data, n)) {
+            dump_address_ += n;
+            dump_left_ -= n;
+        }
+    }
+    const auto s = recorder_.poll();
+    if (!good(s) && !fault_reported_) {
+        fault_reported_ = true;
+        text("ERR storage fault; recording stopped, inspect status; reboot to recover\r\n");
+    }
+    if (recording_was_active_ && !recorder_.busy()) {
+        recording_was_active_ = false;
+        text(good(recorder_.error()) ? "STOPPED: committed and verified; safe to apply magnet\r\n"
+                                     : "STOPPED WITH ERROR\r\n");
+    }
+}
+void Application::flash_test() {
+    // Only this reserved last sector is erased. It is outside recorder address limits.
+    const auto wait = [this](std::uint32_t timeout) {
+        const auto begin = clock_.micros();
+        bool ready{};
+        do {
+            if (!good(flash_.ready(ready)))
+                return false;
+            if (ready)
+                return true;
+            serial_.poll();
+            clock_.delay_ms(1);
+        } while (clock_.micros() - begin < timeout);
+        return false;
+    };
+    if (!good(flash_.erase_sector(config::test_sector)) || !wait(2000000)) {
+        text("FLASH TEST FAIL erase\r\n");
+        return;
+    }
+    std::array<std::uint8_t, 256> tx{}, rx{};
+    for (unsigned i = 0; i < tx.size(); ++i)
+        tx[i] = static_cast<std::uint8_t>(i ^ 0xa5);
+    if (!good(flash_.program(config::test_sector, tx.data(), tx.size())) || !wait(20000) ||
+        !good(flash_.read(config::test_sector, rx.data(), rx.size())) || tx != rx)
+        text("FLASH TEST FAIL readback\r\n");
+    else
+        text("FLASH TEST PASS (>16MiB four-byte address, full page); reserved last sector changed\r\n");
+}
+void Application::run() {
+    board::initialize();
+    text("\r\nUnderwater recorder v0.1; 115200 8N1; initialization may scan existing Flash\r\n");
+    serial_.poll();
+    flash_status_ = flash_.initialize();
+    if (good(flash_status_)) {
+        const auto s = recorder_.recover();
+        // Full media is still available for dump/explicit erase.
+        if (!good(s) && s != Status::full)
+            flash_status_ = s;
+    }
+    imu_status_ = imu_.initialize();
+    mag_status_ = mag_.initialize();
+    pressure_status_ = pressure_.initialize();
+#ifdef UW_HARDWARE_TEST
+    text("HARDWARE TEST MODE: start disabled; use sensors/status/flash_test YES\r\n");
+#else
+    text("READY: help / sensors / zero / start / stop; existing data is never auto-erased\r\n");
+#endif
+#ifdef UW_AUTOSTART
+    start();
+#endif
+    while (true) {
+        serial_.poll();
+        char c{};
+        for (unsigned i = 0; i < 16 && serial_.read_char(c); ++i)
+            if (lines_.feed(c))
+                command(parse_command(lines_.line()));
+        sample(clock_.micros());
+        background();
+    }
+}
+} // namespace uw

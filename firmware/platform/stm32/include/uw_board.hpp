@@ -1,0 +1,50 @@
+#pragma once
+#include "uw/ports.hpp"
+extern "C" {
+#include "main.h"
+extern SPI_HandleTypeDef hspi1;
+extern I2C_HandleTypeDef hi2c1;
+extern UART_HandleTypeDef huart1;
+extern ADC_HandleTypeDef hadc1;
+void uw_generated_initialize(void);
+}
+namespace uw::board {
+void initialize();
+struct Edges {
+    std::uint32_t accel_time, gyro_time, accel_count, gyro_count;
+};
+Edges edges();
+std::uint16_t supply_mv();
+class StmClock final : public Clock {
+public:
+    std::uint32_t micros() const override;
+    void delay_ms(std::uint32_t ms) override { HAL_Delay(ms); }
+};
+class StmSpi final : public SpiDevice {
+public:
+    StmSpi(GPIO_TypeDef *port, std::uint16_t pin) : port_(port), pin_(pin) {}
+    Status exchange(const std::uint8_t *tx, std::uint8_t *rx, std::size_t n) override;
+
+private:
+    GPIO_TypeDef *port_;
+    std::uint16_t pin_;
+};
+class StmI2c final : public I2cDevice {
+public:
+    explicit StmI2c(std::uint8_t address) : address_(std::uint16_t(address) << 1) {}
+    Status write(const std::uint8_t *data, std::size_t n) override;
+    Status read(std::uint8_t *data, std::size_t n) override;
+    Status read_register(std::uint8_t reg, std::uint8_t *data, std::size_t n) override;
+
+private:
+    std::uint16_t address_;
+};
+class Serial {
+public:
+    bool read_char(char &c);
+    bool write(const std::uint8_t *data, std::size_t n);
+    bool write(const char *s) { return write(reinterpret_cast<const std::uint8_t *>(s), std::strlen(s)); }
+    void poll();
+    std::size_t available() const;
+};
+} // namespace uw::board

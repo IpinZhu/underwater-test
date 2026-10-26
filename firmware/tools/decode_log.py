@@ -1,0 +1,97 @@
+"""Decode UWPG Flash pages to CSV. Standard library only; sensor axes remain native."""
+from __future__ import annotations
+import argparse
+import csv
+import struct
+import sys
+import zlib
+from pathlib import Path
+
+PAGE = 256
+MAGIC = 0x47505755
+MARKER = 0xC0DEC0DE
+TYPES = {1: "acceleration", 2: "gyro", 3: "magnetic", 4: "pressure", 5: "voltage", 6: "diagnostics"}
+
+def div(a: int, b: int) -> int:
+    """C++ signed division truncates toward zero."""
+    return (abs(a) // abs(b)) * (-1 if (a < 0) != (b < 0) else 1)
+
+def compensate(c: tuple[int, ...], d1: int, d2: int) -> tuple[int, int]:
+    dt = d2 - c[5] * 256
+    temp = 2000 + div(dt * c[6], 8388608)
+    sens = c[1] * 32768 + div(c[3] * dt, 256)
+    off = c[2] * 65536 + div(c[4] * dt, 128)
+    delta = temp - 2000
+    if temp < 2000:
+        ti, oi, si = div(3 * dt * dt, 8589934592), div(3 * delta * delta, 2), div(5 * delta * delta, 8)
+        if temp < -1500:
+            oi += 7 * (temp + 1500) ** 2
+            si += 4 * (temp + 1500) ** 2
+    else:
+        ti, oi, si = div(2 * dt * dt, 137438953472), div(delta * delta, 16), 0
+    return div(div(d1 * (sens - si), 2097152) - (off - oi), 8192) * 10, temp - ti
+
+def valid(page: bytes) -> bool:
+    if len(page) != PAGE or struct.unpack_from("<I", page)[0] != MAGIC or page[4] != 1 or page[5] > 2:
+        return False
+    count, = struct.unpack_from("<H", page, 6)
+    size, = struct.unpack_from("<H", page, 16)
+    crc, marker = struct.unpack_from("<II", page, 248)
+    return (count <= 19 and size <= 228 and (page[5] != 1 or size == count * 12)
+            and marker == MARKER and zlib.crc32(page[:248]) == crc)
+
+def records(data: bytes, density: float = 997.0):
+    metadata: dict[int, tuple[tuple[int, ...], int]] = {}
+    for offset in range(0, len(data), PAGE):
+        p = data[offset:offset + PAGE]
+        if not valid(p):
+            if p and p != b"\xff" * len(p):
+                print(f"warning: rejected incomplete/corrupt page at dump offset 0x{offset:x}", file=sys.stderr)
+            continue
+        session, = struct.unpack_from("<I", p, 12)
+        if p[5] == 0:
+            size, = struct.unpack_from("<H", p, 16)
+            if size >= 44 and p[20:28] == b"UWCFG001":
+                surface, = struct.unpack_from("<i", p, 40)
+                metadata[session] = (struct.unpack_from("<8H", p, 48), surface)
+            continue
+        if p[5] != 1:
+            continue
+        count, = struct.unpack_from("<H", p, 6)
+        for i in range(count):
+            r = p[20 + i * 12:32 + i * 12]
+            kind, flags, time_us = struct.unpack_from("<BBI", r)
+            row = {"session": session, "type": TYPES.get(kind, f"unknown_{kind}"), "time_us": time_us, "flags": flags}
+            if kind == 4:
+                d1, d2 = int.from_bytes(r[6:9], "little"), int.from_bytes(r[9:12], "little")
+                row.update(d1=d1, d2=d2)
+                if session in metadata:
+                    c, surface = metadata[session]
+                    pa, temp = compensate(c, d1, d2)
+                    row.update(pressure_pa=pa, temperature_c=temp / 100, depth_m=(pa - surface) / (density * 9.80665))
+            else:
+                xyz = struct.unpack_from("<3h", r, 6)
+                row.update(zip(("raw_x", "raw_y", "raw_z"), xyz))
+                scale, units = {1: (24 / 32768, "g"), 2: (2000 / 32768, "deg/s"), 3: (0.15, "uT"),
+                                5: (1, "mV"), 6: (1, "count")}.get(kind, (1, "raw"))
+                row.update(zip(("x", "y", "z"), (v * scale for v in xyz)))
+                row["units"] = units
+            yield row
+
+FIELDS = ["session", "type", "time_us", "flags", "raw_x", "raw_y", "raw_z",
+          "x", "y", "z", "units", "d1", "d2", "pressure_pa", "temperature_c", "depth_m"]
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("input", type=Path)
+    ap.add_argument("output", type=Path)
+    ap.add_argument("--density", type=float, default=997.0)
+    args = ap.parse_args()
+    if args.density <= 0:
+        ap.error("--density must be positive")
+    with args.output.open("w", newline="", encoding="utf-8-sig") as stream:
+        writer = csv.DictWriter(stream, FIELDS)
+        writer.writeheader()
+        for row in records(args.input.read_bytes(), args.density):
+            writer.writerow(row)
+if __name__ == "__main__":
+    main()
