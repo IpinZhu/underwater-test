@@ -159,10 +159,9 @@ extern "C" void HAL_UART_ErrorCallback(UART_HandleTypeDef *uart) {
 void operator delete(void *) noexcept {}
 void operator delete(void *, std::size_t) noexcept {}
 extern "C" void __cxa_pure_virtual(void) { Error_Handler(); }
-extern "C" void _init(void) {}
-extern "C" void _fini(void) {}
+
 // Bare-metal firmware never terminates; global objects have static lifetime.
 extern "C" {
-void *__dso_handle = nullptr;
+
 int __aeabi_atexit(void *, void (*)(void *), void *) { return 0; }
 }

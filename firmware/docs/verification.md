@@ -1,39 +1,36 @@
 # 验证记录
 
-日期：2026-10-27
+日期：2026-10-27；基线为本次替换后的Makefile版mcu目录。
 
-## 环境
+## 构建入口
 
-- Windows PowerShell
-- xmake 2.9.7
-- ARM GNU Toolchain 14.2.Rel1 / arm-none-eabi-g++ 14.2.1
-- MinGW g++ 14.2.0（主机测试）
-- Python 3（解码工具测试）
+- 日常编译：xmake。
+- 烧录：xmake run，使用唯一的openocd.cfg。
+- 烧录预览：xmake run underwater preview，不访问硬件。
+- MCU配置来源：mcu/Makefile；源码、启动文件、头文件、宏、CPU/FPU/ABI、链接脚本和库由解析器读取。
+- 当前配置：cross/arm/release，普通手动记录模式。
 
-## 已执行
+## 验证结果
 
 | 检查 | 结果 |
 |---|---|
-| 正常固件 build.ps1 -Mode firmware | ELF/HEX/BIN生成成功 |
-| 上板测试固件 build.ps1 -Mode hardware | ELF/HEX/BIN生成成功 |
-| 自动记录固件 build.ps1 -Mode auto | ELF/HEX/BIN生成成功 |
-| C++ 主机测试 | 13组全部通过 |
-| Python unittest | 4项全部通过 |
-| mcu目录SHA256前后比对 | 1283个文件，0个变化，文件总数未变 |
-| 固件烧录/真实硬件测试 | 未执行 |
+| 普通固件 | 编译并生成ELF/HEX/BIN通过 |
+| 自动记录固件 | 编译通过 |
+| 上板测试固件 | 编译通过 |
+| Makefile解析器 | 真实清单、CRLF/LF、GCC选择、嵌套条件、+=、引号路径、循环变量测试通过 |
+| C++主机测试 | 13组全部通过 |
+| Python解码测试 | 4项全部通过 |
+| 新mcu目录SHA256比对 | 1282个文件，整理前后0个变化 |
+| OpenOCD烧录命令 | 预览验证通过，未实际烧录 |
 
-## 镜像大小（arm-none-eabi-size）
+## 当前普通固件
 
-| 模式 | text | data | bss |
-|---|---:|---:|---:|
-| firmware | 34836 | 96 | 19552 |
-| hardware | 33988 | 96 | 19552 |
-| auto | 34852 | 96 | 19552 |
+ARM GNU Toolchain 14.2.Rel1，xmake 2.9.7：
 
-bss统计包含链接脚本预留的4KiB栈空间。链接脚本检查RAM空间足以保留该栈。实际栈峰值仍需上板测量。
+| text | data | bss |
+|---:|---:|---:|
+| 65360 | 1792 | 17792 |
 
-历史上曾在受限环境用LLVM完成ARM交叉构建；迁入本目录并解除限制后，最终三种镜像均使用ARM GCC重新构建。原有mcu文件没有因编译器切换而修改。
+采用生成的48KiB主SRAM/16KiB SRAM2分区脚本。链接映射确认_estack=0x2000C000、_Min_Stack_Size=0x1000；栈由命令行提高到4KiB，生成链接脚本未改动。bss统计包括生成脚本的堆栈预留。
 
-上述验证证明构建和受测逻辑通过，不证明实际传感器通信、FIFO实时吞吐、标定精度或水下实验可靠性。按testing.md完成实板验收。
-## 日常命令接入
-已验证直接 xmake 编译，以及 xmake run underwater preview 对当前ELF生成正确OpenOCD命令。未执行实际烧录。固件目标的 xmake run 会使用ST-Link执行program/verify/reset/exit；主机tests目标仍执行测试。
+真实板卡通信、FIFO持续采集时序、标定、低压及磁铁断电测试尚未执行，按testing.md完成验收。

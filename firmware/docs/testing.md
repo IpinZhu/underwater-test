@@ -41,3 +41,6 @@
 10. 测磁铁移走后地磁计读数恢复情况，完成最终装配后的磁场标定。
 
 注意：flash_test YES是明确的破坏性保留扇区测试；erase YES会删除整颗Flash历史数据。固件绝不在启动时自动调用这两项。
+## Makefile构建回归
+
+xmake lua tests/build/test_makefile.lua 验证真实源码清单、CRLF/LF、GCC变量、嵌套条件、追加赋值、引号路径及循环变量拒绝。CubeMX生成文件不由测试修改。

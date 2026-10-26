@@ -18,7 +18,7 @@ ZJC/
     ├── app/                   C++主程序、配置、任务调度
     ├── components/            传感器、Flash、记录、命令及基础组件
     ├── platform/stm32/        STM32 HAL适配、初始化桥接、链接脚本
-    ├── mcu/l432/              CubeMX自动生成文件，保持不修改
+    ├── mcu/              CubeMX自动生成文件，保持不修改
     ├── tests/                 主机C++与Python测试
     ├── tools/                 模式切换、串口导出及CSV解码
     ├── docs/                  日志协议、测试说明与验证记录
@@ -78,7 +78,7 @@ xmake run underwater preview
 首次需要明确配置，或从主机测试切回正常固件时执行一次：
 
 ~~~powershell
-xmake f -c -p cross -a arm --host_tests=n --hardware_test=n --autostart=n --arm_llvm=n -m release -y
+xmake f -c -p cross -a arm --host_tests=n --hardware_test=n --autostart=n -m release -y
 xmake
 xmake run
 ~~~
@@ -87,21 +87,23 @@ xmake会记住当前配置。主机测试配置下，xmake run执行测试，不
 
 ### 可选构建模式
 
-以下脚本用于切换模式，日常使用xmake和xmake run即可：
+直接通过xmake选项切换，无需额外构建脚本：
 
 ~~~powershell
-# 上电等待串口start
-.\tools\build.ps1 -Mode firmware
+# 上电自动记录
+xmake f --autostart=y --hardware_test=n
+xmake
 
-# 上电自动追加一轮记录，不擦除历史数据
-.\tools\build.ps1 -Mode auto
+# 上板测试模式，禁止记录
+xmake f --autostart=n --hardware_test=y
+xmake
 
-# 上板测试：禁止记录，保留传感器和Flash测试命令
-.\tools\build.ps1 -Mode hardware
+# 正常手动记录
+xmake f --autostart=n --hardware_test=n
+xmake
 ~~~
 
-脚本对应产物分别在build/firmware、build/auto、build/hardware下的cross/arm/release目录。切换后，xmake run烧录当前选定模式的ELF。
-
+各模式统一输出到build/cross/arm/release/，xmake run烧录当前模式。MCU源码、头文件目录、CPU/FPU/ABI和链接脚本从mcu/Makefile读取。CubeMX重新生成后执行xmake f -c，再执行xmake -r。
 ## 软件结构
 
 - app负责对象装配、采集调度和实验状态；入口是app/src/main.cpp。
@@ -153,10 +155,13 @@ python tools/decode_log.py experiment.bin experiment.csv --density 997
 在firmware目录执行：
 
 ~~~powershell
-.\tools\build.ps1 -Mode tests
+xmake lua tests/build/test_makefile.lua
+xmake f -c -p mingw -a x86_64 --host_tests=y -m release -y
+xmake
+xmake run tests
 python -m unittest discover -s tests/python -v
 ~~~
 
-已通过13组C++主机测试和4项Python解码测试；正常、自动记录、上板测试三种固件均已用ARM GCC编译。CubeMX目录1283个文件在开发前后SHA256一致。
+已通过13组C++主机测试和4项Python解码测试；正常、自动记录、上板测试三种固件均已用ARM GCC编译。Makefile解析器另有声明清单、换行、条件分支等测试；新的CubeMX目录1282个文件在整理前后以SHA256核对。
 
 实际PCB烧录、传感器波形、连续10分钟采集吞吐、测深/磁场标定、防水密封和磁铁断电仍需实板验收。当前硬件README包含早期设计内容，选型、引脚及机械细节以实际KiCad工程和采购型号为准。
