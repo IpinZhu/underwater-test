@@ -9,6 +9,7 @@
 ~~~text
 ZJC/
 ├── README.md                  项目总览、构建、烧录与实验流程
+├── agent.md                   开发约束、检查命令与已知问题
 ├── hardware/                  KiCad 原理图、PCB、项目与本地器件库
 │   ├── underwater.kicad_pro
 │   ├── underwater.kicad_sch
@@ -17,10 +18,10 @@ ZJC/
 └── firmware/
     ├── app/                   C++主程序、配置、任务调度
     ├── components/            传感器、Flash、记录、命令及基础组件
-    ├── platform/stm32/        STM32 HAL适配、初始化桥接、链接脚本
-    ├── mcu/              CubeMX自动生成文件，保持不修改
+    ├── platform/stm32/        STM32 HAL适配与初始化桥接
+    ├── mcu/                   CubeMX自动生成文件，保持不修改
     ├── tests/                 主机C++与Python测试
-    ├── tools/                 模式切换、串口导出及CSV解码
+    ├── tools/                 串口导出及CSV解码
     ├── docs/                  日志协议、测试说明与验证记录
     ├── xmake.lua              编译、镜像生成及烧录入口
     └── README.md              固件详细说明
@@ -104,6 +105,7 @@ xmake
 ~~~
 
 各模式统一输出到build/cross/arm/release/，xmake run烧录当前模式。MCU源码、头文件目录、CPU/FPU/ABI和链接脚本从mcu/Makefile读取。CubeMX重新生成后执行xmake f -c，再执行xmake -r。
+
 ## 软件结构
 
 - app负责对象装配、采集调度和实验状态；入口是app/src/main.cpp。
@@ -136,6 +138,14 @@ xmake
 
 默认最多记录10分钟；空间不足、存储故障或低电压也会停止。Flash写满后不覆盖、不自动擦除。连续记录的丢弃计数、FIFO丢失事件和I/O错误应为零，否则需检查本轮数据质量。
 
+## 时间戳
+
+每条记录保存uint32相对时间，单位µs；CSV字段为time_us，并用session区分记录会话。处理start时读取TIM2作为时间原点，不是模型释放或入水瞬间，首条数据不保证从0开始。没有保存年月日、UTC或RTC日历时间。
+
+TIM2按1MHz计数，1µs是计数分辨率，不代表采样时刻有1µs精度。加速度和陀螺仪用最近DRDY中断及标称ODR回推FIFO时间；地磁使用读取完成时间；压力使用转换中点估计。具体规则、标志和限制见[固件时间戳说明](firmware/README.md#时间戳与同步限制)。
+
+已知问题（尚未修复）：首个压力结果可能来自start之前启动的转换，估计时刻早于本轮原点时，uint32减法可能下溢，出现接近4294967296µs的异常时间。正式实验前需要补跨会话边界处理及回归测试；当前不能假定所有time_us都在本轮10分钟范围内。
+
 ## 数据导出
 
 先保持固件空闲，再在firmware目录执行：
@@ -165,3 +175,5 @@ python -m unittest discover -s tests/python -v
 已通过13组C++主机测试和4项Python解码测试；正常、自动记录、上板测试三种固件均已用ARM GCC编译。Makefile解析器另有声明清单、换行、条件分支等测试；新的CubeMX目录1282个文件在整理前后以SHA256核对。
 
 实际PCB烧录、传感器波形、连续10分钟采集吞吐、测深/磁场标定、防水密封和磁铁断电仍需实板验收。当前硬件README包含早期设计内容，选型、引脚及机械细节以实际KiCad工程和采购型号为准。
+
+开发维护约束见[agent.md](agent.md)。

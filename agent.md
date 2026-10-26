@@ -1,0 +1,77 @@
+# 项目维护说明
+
+本文供维护者和开发agent使用。先阅读[项目README](README.md)与[固件说明](firmware/README.md)，再查看当前Git状态。适用范围为本仓库；用户当前明确指令优先。
+
+## 目录边界
+
+- hardware/为KiCad原理图、PCB、本地符号及封装库。具体连接以当前工程为准，hardware/README.md包含早期设计内容。
+- firmware/app/放C++应用入口、对象装配、配置和实验流程。
+- firmware/components/按功能放独立组件。驱动依赖ports/core，不直接引用STM32 HAL。
+- firmware/platform/stm32/实现HAL适配和生成初始化接入。
+- firmware/mcu/为CubeMX生成目录，不直接修改、重排或格式化其中的文件。用户重新生成后，适配mcu外的构建和平台层。
+- firmware/makefile_luaparser/负责读取生成Makefile的声明，不执行其中的recipes或shell命令。
+- firmware/tests/保留主机、解析器和解码测试；tools/只放数据导出等必要工具。
+
+## 构建与源码管理
+
+- MCU源码、启动文件、包含目录、宏、CPU/FPU/ABI和链接脚本以firmware/mcu/Makefile为来源，不另维护HAL源码清单或复制链接脚本。
+- 固件用C++20，不使用异常、RTTI或动态内存。接口抽象放ports，避免在驱动中耦合板级引脚或HAL句柄。
+- 日常入口保持xmake编译、xmake run烧录；烧录配置统一为firmware/openocd.cfg。不要重复新增PowerShell构建入口、备用链接脚本或工具链回退流程。
+- 当前平台层仍修正生成代码中的IMU中断GPIO、SPI位宽/分频、ADC采样时间等。不能因Makefile可用就盲目删除这些修正。
+- 新组件附必要的正常、边界和错误路径测试。修改数据格式时同步版本、元数据、解码器和协议说明。
+
+## 验证命令
+
+以下命令在firmware目录执行。
+
+~~~powershell
+# 固件
+xmake f -c -p cross -a arm --host_tests=n --hardware_test=n --autostart=n -m release -y
+xmake
+
+# 仅预览烧录命令，不连接硬件
+xmake run underwater preview
+
+# Makefile解析器
+xmake lua tests/build/test_makefile.lua
+
+# C++组件测试
+xmake f -c -p mingw -a x86_64 --host_tests=y -m release -y
+xmake
+xmake run tests
+
+# Python解码器
+python -m unittest discover -s tests/python -v
+~~~
+
+xmake记住配置。主机测试结束后切回cross/arm和正常固件选项，避免下一次xmake run执行错误目标。CubeMX重新生成后重新配置并执行xmake -r。按改动影响范围执行检查；纯文档修改检查链接、格式和Git差异即可。
+
+对mcu接入层的改动，核对当前生成文件的SHA256没有被修改，并检查链接映射的主RAM边界及至少4KiB栈。编译通过和假设备测试不能代替上板通信、时序与连续记录验收。
+
+## 当前数据与时间假设
+
+- IMU原生记录：加速度1600Hz、±24g；陀螺仪1000Hz、±2000deg/s。
+- 地磁100Hz；MS5837使用30BA公式，压力目标50Hz、OSR4096。
+- 坐标按传感器原生轴保存。板上1脚方向不能直接当作感测轴方向，未经验证不写死轴交换或符号。
+- 每条记录time_us是相对本轮start的uint32微秒值，源于1MHz TIM2；不是RTC日期，也不是模型释放时刻。
+- IMU按DRDY和ODR回推FIFO时间；地磁为读取时间；压力为转换中点估计。estimated_time标记不应被忽略。
+- 暂未完成sensor-time同步、滤波延迟补偿或精密时钟校准，不能把1µs分辨率写成1µs精度。
+- 已知未修复问题：MS5837首个结果可能跨越start边界，导致相对时间uint32下溢。修复时补充状态机/应用边界测试，不能只在CSV中静默删掉异常值来掩盖问题。
+- 压力D2温度值更新频率低于D1，没有单独的温度采样时间戳。
+
+## 数据保留与硬件操作
+
+- 默认启动只恢复和追加，不擦除、不覆盖历史实验；最后4KiB保留用于明确触发的Flash测试。
+- erase YES会擦除整颗Flash；flash_test YES会擦除保留扇区。没有用户对实际设备操作的授权时，只构建、测试和预览，不执行烧录或擦除。
+- 霍尔会直接切电，软件不能延迟关机；先stop并等待STOPPED，再贴磁铁。操作磁铁应远离地磁测量区。
+- 同一页编程不是掉电原子操作；CRC和尾标记用于识别完整页，RAM缓存和正在编程的页可能丢失。
+
+## 保持工作区干净
+
+- 保留用户已有改动，不把无关修改混入本次提交，也不为了干净而回退用户文件。
+- 删除已被新实现替代的重复代码与配置，同时更新README和引用；保留必要的测试及原始数据。
+- build/、.xmake/和Python缓存不提交。firmware/.gitignore的/build/必须保持根目录锚定，避免误忽略tests/build/。
+- 不做无范围的递归删除。清理前核实具体路径，源文件和生成缓存分开处理。
+- 按用户要求完成提交，不主动推送远端；提交前查看暂存差异并运行git diff --cached --check，提交后检查git status。
+
+[日志格式](firmware/docs/log-format.md) · [上板测试](firmware/docs/testing.md) · [验证记录](firmware/docs/verification.md)
