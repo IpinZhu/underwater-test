@@ -85,7 +85,7 @@ mcu/                       CubeMX生成代码、Makefile、启动文件、链接
 
 ## 模式切换
 
-模式由xmake选项控制，不再提供重复的PowerShell构建脚本。
+上板测试模式由xmake选项控制。autostart编译选项仅提供未保存配置时的默认值；Flash中的有效配置优先，可通过上位机或串口修改并保存。
 
 ~~~powershell
 # 自动记录：上电开始追加记录，不擦除历史数据
@@ -189,11 +189,15 @@ MS5837在空闲时也运行转换，start目前不重置该转换状态。若首
 
 ## 操作与数据导出
 
-串口命令以换行结束：help、status、sensors、zero、start、stop、dump 地址 长度、erase YES、flash_test YES。
+串口命令以换行结束：help、info、status、sensors、zero、start、stop、config、config set 秒数 自动开始 水面压力Pa、config save、dump 地址 长度、erase YES、flash_test YES。
+
+`info` 返回 `UWREC 1 log_limit=33550336`。`config` 返回 `UWCONFIG 1 duration_s=600 autostart=0 surface_pa=101325 persisted=0`（数值为默认示例）。`config set 120 0 101325` 完整验证后应用RAM参数并返回同格式配置；`config save` 写入并读回验证后返回 `persisted=1`。配置范围：记录时长1–600整数秒、自动开始0/1、水面压力30000–200000整数Pa。设置、保存和归零要求记录器空闲、未擦除/下载且存储就绪。自动开始只影响下次上电，不会因应用参数立即开始记录；`zero`只更新RAM，需保存才跨重启保留。
+
+配置使用原本保留的最后4KiB，不缩小或覆盖历史记录区。16个256字节页按顺序追加，使用UWSET001版本标识、CRC32和尾标记；启动取最后有效页，读取故障会报告并禁止自动开始。16页写满后，下次保存仅擦除并重用这个预留扇区；**回收期间断电可能丢失保存配置并回到默认值，但不影响实验日志**。保存期间保持供电。未改变的已保存配置不会重复写入。`flash_test YES`发现已保存配置时拒绝擦除该扇区；`erase YES`仍擦除整片Flash，包括配置，并恢复编译默认值。
 
 正常流程：移走磁铁 → 等READY → sensors/status → 水面静置并zero → start → 实验 → stop → 收到STOPPED后贴磁铁。
 
-最后4KiB用于明确触发的flash_test YES，采集不进入该区。erase YES会擦除整颗Flash。启动只恢复和追加，不自动擦除或覆盖。写满停止；默认每轮10分钟。
+最后4KiB为配置保存及受保护的显式Flash测试预留区，采集不进入该区。erase YES会擦除整颗Flash及配置。启动只恢复和追加，不自动擦除或覆盖。写满停止；默认每轮10分钟，可运行时配置为1–600秒。
 
 ~~~powershell
 python -m pip install pyserial

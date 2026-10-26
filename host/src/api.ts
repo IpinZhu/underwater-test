@@ -1,0 +1,217 @@
+import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
+
+export interface Parameters { durationS: number; autostart: boolean; surfacePa: number; persisted: boolean }
+export interface DeviceStatus {
+  state: string; session: number; end: number; committed: number; queued: number;
+  dropped: number; fifoLoss: number; ioErrors: number; supplyMv: number; error: number;
+}
+export interface Endpoint { id: string; name: string; kind: string }
+export interface Connection { parameters: Parameters; status: DeviceStatus; simulated: boolean }
+export interface ControlResult { message: string; status: DeviceStatus; parameters: Parameters }
+export interface Point { time: number; value: number }
+export interface Series { key: string; label: string; unit: string; points: Point[] }
+export interface LogRow {
+  session: number; kind: string; timeUs: number; flags: number;
+  rawX: number | null; rawY: number | null; rawZ: number | null;
+  x: number | null; y: number | null; z: number | null; units: string | null;
+  d1: number | null; d2: number | null; pressurePa: number | null;
+  temperatureC: number | null; depthM: number | null;
+}
+export interface LogView {
+  selectedSession: number | null; sessions: number[]; recordCount: number;
+  validPages: number; rejectedPages: number; warnings: string[]; series: Series[]; preview: LogRow[];
+}
+export interface Progress { received: number; total: number }
+export const desktop = isTauri();
+export const MAX_LOG_BYTES = 32 * 1024 * 1024;
+const defaults = (): Parameters => ({ durationS: 600, autostart: false, surfacePa: 101325, persisted: false });
+let params = defaults();
+let connected = false;
+let downloaded = false;
+let downloadGeneration = 0;
+let startedAt: number | null = null;
+let stoppingUntil = 0;
+let status: DeviceStatus = {
+  state: 'idle', session: 2, end: 256 * 780, committed: 0, queued: 0,
+  dropped: 0, fifoLoss: 0, ioErrors: 0, supplyMv: 3910, error: 0,
+};
+
+export function validate(value: Pick<Parameters, 'durationS' | 'autostart' | 'surfacePa'>) {
+  if (!Number.isInteger(value.durationS) || value.durationS < 1 || value.durationS > 600)
+    throw new Error('记录时长必须是 1–600 秒的整数');
+  if (!Number.isInteger(value.surfacePa) || value.surfacePa < 30000 || value.surfacePa > 200000)
+    throw new Error('水面压力必须是 30000–200000 Pa 的整数');
+  if (typeof value.autostart !== 'boolean') throw new Error('自动记录参数必须为布尔值');
+}
+function requireConnection() { if (!connected) throw new Error('设备未连接'); }
+function simulatedStatus(): DeviceStatus {
+  if (startedAt !== null) {
+    const elapsed = Math.min(params.durationS, (Date.now() - startedAt) / 1000);
+    status.committed = Math.floor(elapsed * 2750);
+    if (elapsed >= params.durationS) { startedAt = null; status.state = 'idle'; }
+  }
+  if (stoppingUntil && Date.now() >= stoppingUntil) {
+    status.state = 'idle'; status.queued = 0; stoppingUntil = 0;
+  }
+  return { ...status };
+}
+function assertIdle() {
+  requireConnection();
+  if (simulatedStatus().state !== 'idle') throw new Error('请先停止记录并刷新状态，等待设备空闲');
+}
+export function downloadText(name: string, body: string, type = 'text/plain;charset=utf-8') {
+  const url = URL.createObjectURL(new Blob([body], { type }));
+  const anchor = document.createElement('a'); anchor.href = url; anchor.download = name; anchor.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function simulatedRows(density: number, session: number | null): LogRow[] {
+  const rows: LogRow[] = [];
+  for (const id of session === null ? [1, 2] : [session]) {
+    for (let i = 0; i <= 1200; i++) {
+      const t = i / 20;
+      const empty = (): LogRow => ({
+        session: id, kind: '', timeUs: Math.round(t * 1e6), flags: 5,
+        rawX: null, rawY: null, rawZ: null, x: null, y: null, z: null,
+        units: null, d1: null, d2: null, pressurePa: null, temperatureC: null, depthM: null,
+      });
+      for (const kind of ['acceleration', 'gyro', 'magnetic']) {
+        const row = empty(); row.kind = kind;
+        const scale = kind === 'acceleration' ? 0.2 : kind === 'gyro' ? 18 : 24;
+        row.x = Math.sin(t * 1.8 + id) * scale;
+        row.y = Math.cos(t * 1.2) * scale * 0.7;
+        row.z = (kind === 'acceleration' ? 1 : kind === 'magnetic' ? 35 : 0) + Math.sin(t * 0.6) * scale * 0.4;
+        const lsb = kind === 'acceleration' ? 24 / 32768 : kind === 'gyro' ? 2000 / 32768 : 0.15;
+        row.rawX = Math.round(row.x / lsb); row.rawY = Math.round(row.y / lsb); row.rawZ = Math.round(row.z / lsb);
+        row.units = kind === 'acceleration' ? 'g' : kind === 'gyro' ? 'deg/s' : 'uT';
+        rows.push(row);
+      }
+      const pressure = empty(); pressure.kind = 'pressure'; pressure.flags = 1;
+      pressure.pressurePa = Math.round(101325 + Math.sin(Math.PI * t / 60) ** 2 * 29000);
+      pressure.temperatureC = 21 + Math.sin(t / 20) * 0.3;
+      pressure.depthM = (pressure.pressurePa - 101325) / (density * 9.80665);
+      pressure.d1 = 4000000 + Math.round(t * 100); pressure.d2 = 7800000; rows.push(pressure);
+      if (i % 20 === 0) {
+        const voltage = empty(); voltage.kind = 'voltage'; voltage.flags = 0;
+        voltage.x = voltage.rawX = 3950 - Math.round(t * 0.5); voltage.units = 'mV'; rows.push(voltage);
+        const diagnostic = empty(); diagnostic.kind = 'diagnostics'; diagnostic.flags = 0;
+        diagnostic.x = diagnostic.y = diagnostic.z = diagnostic.rawX = diagnostic.rawY = diagnostic.rawZ = 0;
+        diagnostic.units = 'count'; rows.push(diagnostic);
+      }
+    }
+  }
+  return rows;
+}
+function simulatedView(density: number, session: number | null): LogView {
+  if (!downloaded) throw new Error('请先读取模拟日志');
+  const selected = session ?? 2;
+  const rows = simulatedRows(density, selected);
+  const series: Series[] = [];
+  const names: Record<string, string> = { acceleration: '加速度', gyro: '角速度', magnetic: '地磁', voltage: '系统电压', diagnostics: '诊断' };
+  for (const kind of ['acceleration', 'gyro', 'magnetic', 'voltage', 'diagnostics']) {
+    const source = rows.filter(r => r.session === selected && r.kind === kind);
+    for (const axis of kind === 'voltage' ? ['x'] as const : ['x', 'y', 'z'] as const) {
+      series.push({ key: `${kind}.${axis}`, label: `${names[kind]} ${kind === 'voltage' ? '' : axis.toUpperCase()}`.trim(),
+        unit: source[0]?.units ?? '', points: source.map(row => ({ time: row.timeUs / 1e6, value: row[axis]! })) });
+    }
+  }
+  for (const [field, key, label, unit] of [
+    ['pressurePa', 'pressure_pa', '压力', 'Pa'], ['temperatureC', 'temperature_c', '水温', '°C'], ['depthM', 'depth_m', '深度', 'm'],
+  ] as const) {
+    series.push({ key: `pressure.${key}`, label, unit, points: rows.filter(r => r.session === selected && r.kind === 'pressure').map(r => ({ time: r.timeUs / 1e6, value: r[field]! })) });
+  }
+  return { selectedSession: selected, sessions: [1, 2], recordCount: rows.length, validPages: 780, rejectedPages: 0,
+    warnings: ['模拟数据，仅用于验证操作流程；不是设备实测记录。', '时间为相对会话起点的估计时间，不含 UTC 日期。'], series, preview: rows.slice(0, 150) };
+}
+function validateView(density: number, session: number | null) {
+  if (!Number.isFinite(density) || density < 1 || density > 2000) throw new Error('水密度应在 1–2000 kg/m³ 之间');
+  if (session !== null && (!Number.isInteger(session) || session < 1)) throw new Error('会话编号无效');
+}
+
+export const api = {
+  async discover(): Promise<Endpoint[]> {
+    if (!desktop) throw new Error('串口扫描需要 Tauri 桌面应用');
+    return invoke('discover');
+  },
+  async connect(port: string, simulated: boolean): Promise<Connection> {
+    if (desktop) return invoke('connect_device', { port, simulated });
+    if (!simulated) throw new Error('浏览器模式无法连接真实串口，请启动桌面应用');
+    connected = true;
+    return { parameters: { ...params }, status: simulatedStatus(), simulated: true };
+  },
+  async disconnect() {
+    if (desktop) return invoke<void>('disconnect');
+    connected = false; ++downloadGeneration;
+  },
+  async status(): Promise<DeviceStatus> {
+    if (desktop) return invoke('device_status');
+    requireConnection(); return simulatedStatus();
+  },
+  async read(): Promise<Parameters> {
+    if (desktop) return invoke('read_parameters');
+    requireConnection(); return { ...params };
+  },
+  async write(value: Parameters): Promise<Parameters> {
+    validate(value);
+    const wire = { durationS: value.durationS, autostart: value.autostart, surfacePa: value.surfacePa };
+    if (desktop) return invoke('write_parameters', { params: wire });
+    assertIdle(); params = { ...wire, persisted: false }; return { ...params };
+  },
+  async save(): Promise<Parameters> {
+    if (desktop) return invoke('save_parameters');
+    assertIdle(); params.persisted = true; return { ...params };
+  },
+  async control(action: 'start' | 'stop' | 'zero'): Promise<ControlResult> {
+    if (desktop) return invoke('control', { action });
+    requireConnection();
+    if (action === 'start') {
+      assertIdle(); status.state = 'recording/draining'; ++status.session; startedAt = Date.now();
+    } else if (action === 'stop') {
+      startedAt = null; status.state = 'recording/draining'; stoppingUntil = Date.now() + 1200; status.queued = 19;
+    } else {
+      assertIdle(); params = { ...params, surfacePa: 101325, persisted: false };
+    }
+    return { message: action === 'stop' ? '已请求停止；请刷新状态，等待 idle 后再断电。' : action === 'start' ? '模拟记录已开始。' : '模拟水面压力已归零（未保存）。', status: simulatedStatus(), parameters: { ...params } };
+  },
+  async download(onProgress: (progress: Progress) => void): Promise<LogView> {
+    if (desktop) {
+      const channel = new Channel<Progress>(); channel.onmessage = onProgress;
+      return invoke('download_log', { onProgress: channel });
+    }
+    assertIdle(); const generation = ++downloadGeneration;
+    for (let received = 0; received <= 100; received += 10) {
+      if (generation !== downloadGeneration) throw new Error('下载已取消，模拟链路已关闭');
+      onProgress({ received: received * 2048, total: 204800 });
+      await new Promise(resolve => setTimeout(resolve, 65));
+    }
+    downloaded = true; return simulatedView(997, null);
+  },
+  async cancel() {
+    if (desktop) return invoke<void>('cancel_download');
+    ++downloadGeneration; connected = false;
+  },
+  async load(bytes: Uint8Array): Promise<LogView> {
+    if (!desktop) throw new Error('原始日志解析需要桌面应用');
+    if (bytes.byteLength > MAX_LOG_BYTES) throw new Error('日志不得超过 32 MiB');
+    return invoke('load_log', bytes);
+  },
+  async view(density: number, session: number | null): Promise<LogView> {
+    validateView(density, session);
+    if (desktop) return invoke('view_log', { density, session });
+    return simulatedView(density, session);
+  },
+  async exportCsv(density: number, session: number | null): Promise<boolean> {
+    validateView(density, session);
+    if (desktop) return invoke('export_csv', { density, session });
+    if (!downloaded) throw new Error('请先读取模拟日志');
+    const fields: (keyof LogRow)[] = ['session', 'kind', 'timeUs', 'flags', 'rawX', 'rawY', 'rawZ', 'x', 'y', 'z', 'units', 'd1', 'd2', 'pressurePa', 'temperatureC', 'depthM'];
+    const headers = ['session', 'type', 'time_us', 'flags', 'raw_x', 'raw_y', 'raw_z', 'x', 'y', 'z', 'units', 'd1', 'd2', 'pressure_pa', 'temperature_c', 'depth_m'];
+    const rows = simulatedRows(density, session ?? 2);
+    downloadText('zjc-simulated.csv', '﻿' + headers.join(',') + '\r\n' + rows.map(row => fields.map(field => row[field] ?? '').join(',')).join('\r\n'), 'text/csv;charset=utf-8');
+    return true;
+  },
+  async saveRaw(): Promise<boolean> {
+    if (!desktop) throw new Error('原始日志保存需要桌面应用');
+    return invoke('save_raw');
+  },
+};

@@ -2,6 +2,29 @@
 #include "config.hpp"
 #include <cstdio>
 namespace uw {
+namespace {
+Settings default_settings() {
+    Settings settings{};
+#ifdef UW_AUTOSTART
+    settings.autostart = true;
+#endif
+    return settings;
+}
+} // namespace
+bool Application::settings_ready() const {
+    return !recorder_.busy() && !erasing_ && !dump_left_ && good(flash_status_) && good(settings_status_);
+}
+void Application::report_settings() {
+    if (!good(settings_status_)) {
+        text("ERR configuration unavailable; reboot to recover\r\n");
+        return;
+    }
+    char out[128]{};
+    std::snprintf(out, sizeof(out), "UWCONFIG 1 duration_s=%lu autostart=%u surface_pa=%lu persisted=%u\r\n",
+                  static_cast<unsigned long>(settings_.duration_s), unsigned(settings_.autostart),
+                  static_cast<unsigned long>(settings_.surface_pa), unsigned(settings_store_.persisted(settings_)));
+    text(out);
+}
 void Application::report() {
     char out[384]{};
     const auto e = board::edges();
@@ -30,7 +53,8 @@ void Application::start() {
         text("ERR busy\r\n");
         return;
     }
-    if (!good(imu_status_) || !good(mag_status_) || !good(pressure_status_) || !good(flash_status_)) {
+    if (!good(imu_status_) || !good(mag_status_) || !good(pressure_status_) || !good(flash_status_) ||
+        !good(settings_status_)) {
         text("ERR sensor/storage initialization; use sensors\r\n");
         return;
     }
@@ -53,7 +77,7 @@ void Application::start() {
     put16(metadata + 14, 50);
     put16(metadata + 16, 24);
     put16(metadata + 18, 2000);
-    put32(metadata + 20, surface_pa_);
+    put32(metadata + 20, settings_.surface_pa);
     put32(metadata + 24, session_start_);
     const auto &c = pressure_.coefficients();
     for (unsigned i = 0; i < 8; ++i)
@@ -75,8 +99,39 @@ void Application::command(const Command &cmd) {
         return; // Do not interleave text with binary stream.
     switch (cmd.type) {
     case CommandType::help:
-        text("help | status | sensors | zero | start | stop | dump <address> <bytes> | erase YES | "
-             "flash_test YES\r\n");
+        text("help | info | status | sensors | zero | start | stop | config | "
+             "config set <duration_s> <autostart> <surface_pa> | config save | "
+             "dump <address> <bytes> | erase YES | flash_test YES\r\n");
+        break;
+    case CommandType::info: {
+        char out[64]{};
+        std::snprintf(out, sizeof(out), "UWREC 1 log_limit=%lu\r\n",
+                      static_cast<unsigned long>(config::test_sector));
+        text(out);
+        break;
+    }
+    case CommandType::config:
+        report_settings();
+        break;
+    case CommandType::config_set: {
+        const Settings next{cmd.duration_s, cmd.autostart != 0, cmd.surface_pa};
+        if (!settings_ready())
+            text("ERR configuration requires idle/ready storage\r\n");
+        else if (cmd.autostart > 1 || !next.valid())
+            text("ERR configuration range\r\n");
+        else {
+            settings_ = next;
+            report_settings();
+        }
+        break;
+    }
+    case CommandType::config_save:
+        if (!settings_ready())
+            text("ERR configuration requires idle/ready storage\r\n");
+        else if (!good(settings_store_.save(settings_)))
+            text("ERR configuration save/verify failed; retry or reboot\r\n");
+        else
+            report_settings();
         break;
     case CommandType::status:
         report();
@@ -89,10 +144,12 @@ void Application::command(const Command &cmd) {
         text("OK stopping; wait for STOPPED\r\n");
         break;
     case CommandType::zero:
-        if (recorder_.active() || !have_pressure_)
-            text("ERR zero requires idle and a fresh pressure sample\r\n");
+        if (!settings_ready() || !have_pressure_)
+            text("ERR zero requires idle/ready storage and a fresh pressure sample\r\n");
+        else if (pressure_sample_.pressure_pa < 30000 || pressure_sample_.pressure_pa > 200000)
+            text("ERR surface pressure range 30000..200000 Pa\r\n");
         else {
-            surface_pa_ = pressure_sample_.pressure_pa;
+            settings_.surface_pa = static_cast<std::uint32_t>(pressure_sample_.pressure_pa);
             text("OK surface pressure set\r\n");
         }
         break;
@@ -141,12 +198,16 @@ void Application::command(const Command &cmd) {
             dump_left_ = cmd.size;
         }
         break;
-    case CommandType::flash_test:
-        if (recorder_.busy() || erasing_ || !good(flash_status_))
+    case CommandType::flash_test: {
+        Settings saved{};
+        if (!settings_ready() || !good(settings_store_.recover(saved)))
             text("ERR busy/not ready\r\n");
+        else if (settings_store_.has_saved())
+            text("ERR reserved sector contains saved configuration; flash test refused\r\n");
         else
             flash_test();
         break;
+    }
     default:
         text("ERR unknown command; use help\r\n");
         break;
@@ -167,7 +228,7 @@ void Application::sample(std::uint32_t now) {
     }
     if (!recorder_.active())
         return;
-    if (now - session_start_ >= config::recording_limit_us)
+    if (now - session_start_ >= settings_.duration_us())
         recorder_.stop();
     if (due(now, next_fifo_)) {
         next_fifo_ = now + config::fifo_poll_us;
@@ -241,6 +302,10 @@ void Application::background() {
         } else if (idle) {
             erasing_ = false;
             flash_status_ = recorder_.recover();
+            settings_ = default_settings();
+            settings_status_ = settings_store_.recover(settings_);
+            if (!good(settings_status_))
+                text("ERR configuration recovery after erase\r\n");
             text("ERASED\r\n");
         }
         return;
@@ -308,6 +373,12 @@ void Application::run() {
         if (!good(s) && s != Status::full)
             flash_status_ = s;
     }
+    settings_ = default_settings();
+    if (good(flash_status_)) {
+        settings_status_ = settings_store_.recover(settings_);
+        if (!good(settings_status_))
+            text("ERR configuration recovery; automatic recording disabled\r\n");
+    }
     imu_status_ = imu_.initialize();
     mag_status_ = mag_.initialize();
     pressure_status_ = pressure_.initialize();
@@ -316,9 +387,8 @@ void Application::run() {
 #else
     text("READY: help / sensors / zero / start / stop; existing data is never auto-erased\r\n");
 #endif
-#ifdef UW_AUTOSTART
-    start();
-#endif
+    if (good(settings_status_) && settings_.autostart)
+        start();
     while (true) {
         serial_.poll();
         char c{};

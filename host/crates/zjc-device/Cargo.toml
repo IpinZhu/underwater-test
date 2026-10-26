@@ -1,0 +1,10 @@
+[package]
+name = "zjc-device"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["time", "sync", "rt", "macros", "net", "io-util"] }
+host-transport = { path = "../host-transport" }
+zjc-log = { path = "../zjc-log" }

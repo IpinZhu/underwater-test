@@ -5,6 +5,7 @@
 ## 目录边界
 
 - hardware/为KiCad原理图、PCB、本地符号及封装库。具体连接以当前工程为准，hardware/README.md包含早期设计内容。
+- host/是基于Host框架独立建立的Tauri/Vue上位机；zjc-device处理设备协议与会话，zjc-log处理原始页及CSV，host-transport保持通用。不要改动外部框架源目录。模拟器不能替代串口实机验收。
 - firmware/app/放C++应用入口、对象装配、配置和实验流程。
 - firmware/components/按功能放独立组件。驱动依赖ports/core，不直接引用STM32 HAL。
 - firmware/platform/stm32/实现HAL适配和生成初始化接入。
@@ -61,7 +62,8 @@ xmake记住配置。主机测试结束后切回cross/arm和正常固件选项，
 
 ## 数据保留与硬件操作
 
-- 默认启动只恢复和追加，不擦除、不覆盖历史实验；最后4KiB保留用于明确触发的Flash测试。
+- 默认启动只恢复和追加，不擦除、不覆盖历史实验；最后4KiB保留用于配置日志和受保护的显式Flash测试，不能另占历史记录区。
+- 配置保存16页追加，满后仅回收预留扇区；回收期间掉电可能回到默认配置，不影响实验日志。保存配置后flash_test应拒绝擦除。UW_AUTOSTART仅提供没有保存配置时的默认值。
 - erase YES会擦除整颗Flash；flash_test YES会擦除保留扇区。没有用户对实际设备操作的授权时，只构建、测试和预览，不执行烧录或擦除。
 - 霍尔会直接切电，软件不能延迟关机；先stop并等待STOPPED，再贴磁铁。操作磁铁应远离地磁测量区。
 - 同一页编程不是掉电原子操作；CRC和尾标记用于识别完整页，RAM缓存和正在编程的页可能丢失。

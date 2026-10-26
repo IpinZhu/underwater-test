@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/host-transport", "crates/zjc-log", "crates/zjc-device", "src-tauri"]
+resolver = "2"

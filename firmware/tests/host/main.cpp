@@ -227,6 +227,7 @@ void test_console() {
 }
 } // namespace
 unsigned extra_sensor_tests();
+unsigned settings_tests();
 int main() {
     test_core();
     test_pressure();
@@ -238,6 +239,7 @@ int main() {
     test_failures();
     test_console();
     tests += extra_sensor_tests();
+    tests += settings_tests();
     std::printf("%u test groups passed\n", tests);
     return 0;
 }

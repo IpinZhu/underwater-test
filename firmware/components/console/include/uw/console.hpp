@@ -1,10 +1,12 @@
 #pragma once
 #include "uw/core.hpp"
 namespace uw {
-enum class CommandType { help, status, start, stop, erase, dump, zero, sensors, flash_test, invalid };
+enum class CommandType {
+    help, info, status, start, stop, erase, dump, zero, sensors, flash_test, config, config_set, config_save, invalid
+};
 struct Command {
     CommandType type{CommandType::invalid};
-    std::uint32_t address{}, size{};
+    std::uint32_t address{}, size{}, duration_s{}, autostart{}, surface_pa{};
 };
 Command parse_command(const char *line);
 class LineReader {

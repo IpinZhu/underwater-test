@@ -7,6 +7,7 @@
 #include "uw/w25q256.hpp"
 #include "uw/recording.hpp"
 #include "uw/console.hpp"
+#include "uw/settings.hpp"
 namespace uw {
 class Application {
 public:
@@ -17,6 +18,8 @@ private:
     void sample(std::uint32_t now);
     void background();
     void report();
+    void report_settings();
+    bool settings_ready() const;
     void start();
     void flash_test();
     void text(const char *s) { serial_.write(s); }
@@ -28,6 +31,9 @@ private:
     Ms5837 pressure_{pressure_bus_, clock_};
     W25q256 flash_{flash_bus_, clock_};
     Recorder recorder_{flash_, clock_, config::test_sector};
+    SettingsStore settings_store_{flash_, clock_, config::test_sector};
+    Settings settings_{};
+    Status settings_status_{Status::not_ready};
     board::Serial serial_;
     LineReader lines_;
     PressureSample pressure_sample_{};
@@ -36,7 +42,6 @@ private:
     std::uint32_t next_fifo_{}, next_mag_{}, next_voltage_{}, session_start_{}, acc_samples_{},
         gyr_samples_{}, mag_samples_{}, fifo_losses_{}, io_errors_{};
     std::uint32_t dump_address_{}, dump_left_{}, erase_deadline_{};
-    std::int32_t surface_pa_{101325};
     bool erasing_{}, have_pressure_{}, recording_was_active_{}, fault_reported_{};
 };
 } // namespace uw

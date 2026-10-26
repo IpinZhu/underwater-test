@@ -31,6 +31,24 @@ Command parse_command(const char *line) {
         return {};
     if (equal(line, "help"))
         return {CommandType::help};
+    if (equal(line, "info"))
+        return {CommandType::info};
+    if (equal(line, "config"))
+        return {CommandType::config};
+    if (equal(line, "config save"))
+        return {CommandType::config_save};
+    if (std::strncmp(line, "config set ", 11) == 0) {
+        const char *p = line + 11;
+        Command out{CommandType::config_set};
+        if (!number(p, out.duration_s) || !number(p, out.autostart) || !number(p, out.surface_pa))
+            return {};
+        while (*p == ' ')
+            ++p;
+        if (*p || out.autostart > 1 || out.duration_s < 1 || out.duration_s > 600 ||
+            out.surface_pa < 30000 || out.surface_pa > 200000)
+            return {};
+        return out;
+    }
     if (equal(line, "status"))
         return {CommandType::status};
     if (equal(line, "start"))
