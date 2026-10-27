@@ -1,4 +1,5 @@
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
+import { encodePacket } from './analysis/packet';
 
 export interface Parameters { durationS: number; autostart: boolean; surfacePa: number; persisted: boolean }
 export interface DeviceStatus {
@@ -25,6 +26,8 @@ export interface LogView {
 export interface Progress { received: number; total: number }
 export const desktop = isTauri();
 export const MAX_LOG_BYTES = 32 * 1024 * 1024;
+// UWREC 1 handshake validates this log limit; the final 4 KiB stores configuration.
+export const LOG_CAPACITY_BYTES = MAX_LOG_BYTES - 4096;
 const defaults = (): Parameters => ({ durationS: 600, autostart: false, surfacePa: 101325, persisted: false });
 let params = defaults();
 let connected = false;
@@ -235,6 +238,17 @@ export const api = {
     const lines = rows.map(row => [...fields.map(field => row[field] ?? ''), row.utcMs ?? '', row.utcMs === null ? '' : new Date(row.utcMs).toISOString()].join(','));
     downloadText('zjc-simulated.csv', '﻿' + headers.join(',') + '\r\n' + lines.join('\r\n'), 'text/csv;charset=utf-8');
     return true;
+  },
+  async analysisData(session: number): Promise<ArrayBuffer> {
+    if (!Number.isInteger(session) || session < 1) throw new Error('请选择单个有效分析会话');
+    if (desktop) {
+      const response = await invoke<ArrayBuffer | number[]>('analysis_data', { session });
+      return response instanceof ArrayBuffer ? response : Uint8Array.from(response).buffer;
+    }
+    if (!downloaded) throw new Error('请先读取模拟日志');
+    const rows = simulatedRows(997, session).filter(r => ['acceleration','gyro','magnetic'].includes(r.kind));
+    const kinds = ['acceleration','gyro','magnetic'];
+    return encodePacket({ schema:'zjc-analysis-input-v1', session, utcStartMs:simulatedUtcStart(session), sourceCrc32:'browser-demo-'+session, simulated:true, counts:kinds.map(k=>rows.filter(r=>r.kind===k).length), invalidTime:0, unknownUnits:0, accelerationRange:24, gyroRange:2000, warnings:['浏览器原有模拟日志仅演示界面，不是物理一致的姿态真值。'] }, rows.map(r=>({kind:kinds.indexOf(r.kind)+1,t:r.timeUs/1e6,v:[r.x!,r.y!,r.z!],flags:r.flags})));
   },
   async saveRaw(): Promise<boolean> {
     if (!desktop) throw new Error('原始日志保存需要桌面应用');

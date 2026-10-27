@@ -220,6 +220,15 @@ async fn view_log(
     decode(state.log()?, density, session).await
 }
 #[tauri::command]
+async fn analysis_data(session: u32, state: State<'_, AppState>) -> Result<tauri::ipc::Response> {
+    let bytes = state.log()?;
+    let packet = tokio::task::spawn_blocking(move || zjc_log::analysis_packet(&bytes, session))
+        .await
+        .map_err(|e| e.to_string())??;
+    Ok(tauri::ipc::Response::new(packet))
+}
+
+#[tauri::command]
 async fn export_csv(
     density: f64,
     session: Option<u32>,
@@ -292,6 +301,7 @@ pub fn run() {
             cancel_download,
             load_log,
             view_log,
+            analysis_data,
             export_csv,
             save_raw
         ])

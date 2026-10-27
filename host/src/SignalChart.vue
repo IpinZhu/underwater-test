@@ -3,7 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { Download, Table2, ChartLine, MoveHorizontal } from 'lucide-vue-next';
 import type { Point, Series } from './api';
 
-const props = defineProps<{ series: Series[]; title: string; from: number; to: number; dark: boolean; simulated: boolean; session: number | null; utcStartMs: number | null }>();
+const props = defineProps<{ series: Series[]; title: string; from: number; to: number; dark: boolean; simulated: boolean; session: number | null; utcStartMs: number | null; gaps?: number[] }>();
 const canvas = ref<HTMLCanvasElement>();
 const table = ref(false), textured = ref(true), tablePage = ref(0), hoverTime = ref<number | null>(null);
 const hoverPosition = ref(50);
@@ -43,7 +43,7 @@ const tableRows = computed(() => tableTimes.value.slice(tablePage.value * 25, (t
   const point = nearest(s.points, time); return point && Math.abs(point.time - time) < 1e-7 ? point.value : null;
 }) })));
 const number = (value: number) => Number.isInteger(value) && Math.abs(value) < 1e6 ? String(value) : Math.abs(value) >= 1e6 ? value.toExponential(2) : value.toFixed(Math.abs(value) < 10 ? 3 : 2);
-const plot = { left: 72, right: 86, top: 50, bottom: 48 };
+const plot = { left: 84, right: 100, top: 54, bottom: 54 };
 function selectTime(time: number) {
   const base = visible.value.find(s => s.points.length)?.points;
   hoverTime.value = base ? nearest(base, time)?.time ?? null : null;
@@ -76,9 +76,9 @@ function draw(withHover = true) {
   const surface = style.getPropertyValue('--chart-surface').trim();
   const colors = [1, 2, 3].map(slot => style.getPropertyValue(`--series-${slot}`).trim());
   ctx.fillStyle = surface; ctx.fillRect(0, 0, w, h);
-  ctx.font = '12px "Segoe UI", "Microsoft YaHei", sans-serif'; ctx.fillStyle = ink; ctx.textAlign = 'left';
+  ctx.font = '14px "Segoe UI", "Microsoft YaHei", sans-serif'; ctx.fillStyle = ink; ctx.textAlign = 'left';
   ctx.fillText(`${props.title} · ${unit.value}`, plot.left, 23);
-  ctx.textAlign = 'right'; ctx.font = '10px "Segoe UI", sans-serif';
+  ctx.textAlign = 'right'; ctx.font = '12px "Segoe UI", sans-serif';
   ctx.fillText(`${props.simulated ? '模拟数据 · ' : ''}会话 ${props.session ?? '—'}`, w - 16, 23);
   const pw = w - plot.left - plot.right, ph = h - plot.top - plot.bottom;
   const values = visible.value.flatMap(s => s.points.map(p => p.value));
@@ -86,7 +86,7 @@ function draw(withHover = true) {
   const span = max - min || Math.max(Math.abs(max) * 0.1, 1); min -= span * 0.08; max += span * 0.08;
   const x = (t: number) => plot.left + (t - props.from) / Math.max(1e-9, props.to - props.from) * pw;
   const y = (v: number) => plot.top + (max - v) / (max - min) * ph;
-  ctx.font = '11px "Segoe UI", sans-serif';
+  ctx.font = '13px "Segoe UI", sans-serif';
   for (let i = 0; i <= 4; i++) {
     const py = plot.top + ph * i / 4;
     ctx.strokeStyle = grid; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(plot.left, py); ctx.lineTo(w - plot.right, py); ctx.stroke();
@@ -100,7 +100,7 @@ function draw(withHover = true) {
     if (!series.points.length) return;
     const dash = textured.value ? [[], [8, 4], [2, 4]][index] : [];
     ctx.strokeStyle = colors[index]; ctx.lineWidth = 2; ctx.setLineDash(dash);
-    ctx.beginPath(); series.points.forEach((p, i) => { if (i) ctx.lineTo(x(p.time), y(p.value)); else ctx.moveTo(x(p.time), y(p.value)); }); ctx.stroke(); ctx.setLineDash([]);
+    ctx.beginPath(); series.points.forEach((p, i) => { if (i && !props.gaps?.some(t => t > series.points[i - 1].time && t <= p.time)) ctx.lineTo(x(p.time), y(p.value)); else ctx.moveTo(x(p.time), y(p.value)); }); ctx.stroke(); ctx.setLineDash([]);
     const last = series.points[series.points.length - 1];
     if (series.points.length === 1) {
       ctx.fillStyle = colors[index]; ctx.strokeStyle = surface; ctx.lineWidth = 2;

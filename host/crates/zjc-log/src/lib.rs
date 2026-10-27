@@ -477,6 +477,67 @@ impl Sampler {
     }
 }
 
+/// Complete, physical-unit IMU samples for offline analysis (never the plotted buckets).
+/// Internal IPC packet: UWAI, u32 version, u32 JSON length, u32 count, UTF-8 JSON,
+/// then 20-byte LE records: kind:u8, flags:u8, reserved:u16, time_us:u32, xyz:f32.
+/// This does not change the on-device log or the existing CSV format.
+pub fn analysis_packet(data: &[u8], session: u32) -> Result<Vec<u8>, String> {
+    let scan = scan(data, 997.0)?;
+    let selected = selected_session(&scan, Some(session))?;
+    let meta = scan.metadata.get(&session).and_then(|m| m.as_ref());
+    let mut records = Vec::new();
+    let mut counts = [0usize; 3];
+    let mut invalid_time = 0usize;
+    let mut unknown_units = 0usize;
+    visit_rows(data, selected, &scan.metadata, 997.0, |kind, row| {
+        if !(1..=3).contains(&kind) {
+            return Ok(());
+        }
+        if row.time_us > 600_000_000 {
+            invalid_time += 1;
+            return Ok(());
+        }
+        // Analysis must not infer accelerometer/gyro scales from missing metadata.
+        if kind < 3 && meta.is_none() {
+            unknown_units += 1;
+            return Ok(());
+        }
+        let (Some(x), Some(y), Some(z)) = (row.x, row.y, row.z) else {
+            unknown_units += 1;
+            return Ok(());
+        };
+        if ![x, y, z].iter().all(|v| v.is_finite()) {
+            unknown_units += 1;
+            return Ok(());
+        }
+        records.extend_from_slice(&[kind, row.flags, 0, 0]);
+        records.extend_from_slice(&row.time_us.to_le_bytes());
+        for v in [x, y, z] {
+            records.extend_from_slice(&(v as f32).to_le_bytes());
+        }
+        counts[usize::from(kind - 1)] += 1;
+        Ok(())
+    })?;
+    let header = serde_json::json!({
+        "schema":"zjc-analysis-input-v1", "session":session,
+        "utcStartMs":meta.and_then(|m| m.utc_start_ms),
+        "sourceCrc32":format!("{:08x}",crc32(data)), "simulated":false,
+        "counts":counts,"invalidTime":invalid_time,"unknownUnits":unknown_units,
+        "accelerationRange":meta.map(|m| m.acceleration_range),
+        "gyroRange":meta.map(|m| m.gyro_range),
+        "warnings":scan.warnings.finish(),
+    });
+    let json = serde_json::to_vec(&header).map_err(|e| e.to_string())?;
+    let mut packet = Vec::with_capacity(16 + json.len() + records.len());
+    packet.extend_from_slice(b"UWAI");
+    packet.extend_from_slice(&1u32.to_le_bytes());
+    packet.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    packet.extend_from_slice(&(counts.iter().sum::<usize>() as u32).to_le_bytes());
+    packet.extend_from_slice(&json);
+    packet.extend_from_slice(&records);
+    Ok(packet)
+}
+
 pub fn decode(data: &[u8], density: f64, session: Option<u32>) -> Result<LogView, String> {
     let mut scan = scan(data, density)?;
     let selected = selected_session(&scan, session)?;

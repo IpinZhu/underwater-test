@@ -6,7 +6,7 @@
 
 - 本目录是面向 ZJC 水下记录仪的独立上位机，从项目外部的 Host 框架复制而来；原框架目录不作为构建依赖，也不应在其中修改。
 - 技术栈：Rust + Tauri 2 + Vue 3 + TypeScript + Vite。
-- 业务只覆盖两件事：读取设备日志并导出/绘图；读取、应用和保存设备行为配置。不要扩成通用实时控制或自动实验平台。
+- 业务覆盖：读取设备日志并导出/绘图；读取、应用和保存设备配置；用户授权的本地离线数据分析（地磁校准、预处理、姿态融合与导出）。不要扩成通用实时控制或自动实验平台。
 
 ## 结构
 
@@ -18,6 +18,7 @@
 | `src-tauri/src/lib.rs` | 薄 Tauri 桥：会话锁、取消、原始日志缓存、CSV/原始文件保存 |
 | `src/api.ts` | 类型化调用与浏览器模拟环境 |
 | `src/App.vue`、`src/SignalChart.vue` | 工作台、参数页、曲线/表格/PNG |
+| `src/AnalysisPanel.vue`、`src/analysis/` | 离线分析 UI、工作线程、完整输入、地磁校准、滤波、姿态解算与导出；算法见 [docs/analysis.md](docs/analysis.md) |
 | `tests/smoke.mjs` | 通过 Chrome DevTools Protocol 驱动浏览器/桌面模拟流程；产物在忽略的 `tests/artifacts/` |
 
 Rust DTO 使用 camelCase 输出到 TypeScript。修改字段时同步 `zjc-log`/`zjc-device`、`api.ts`、组件和测试。
@@ -45,6 +46,8 @@ Rust DTO 使用 camelCase 输出到 TypeScript。修改字段时同步 `zjc-log`
 - 多会话时间轴互相独立，不能拼接。UWCFG002新增UTC锚点仅在本次启动已校时时有效，UWCFG001或未校时不推测绝对时间；LSI/串口延迟使UTC不适于精密同步。锚点在元数据偏移52～59（Unix毫秒），偏移60为有效标志；CSV在原有16列后追加`utc_ms`、`utc_iso`，异常下溢时保留原time_us但不生成UTC。已知 start 边界 uint32 下溢必须保留并告警，不能为了图表好看过滤。
 - 压力/温度/深度依赖会话元数据和 30BA 校准；缺失时只保留 D1/D2，不猜单位。
 - 原生坐标未验证轴变换，界面和文档不得声称已完成板坐标映射。
+- 分析使用所选会话完整有效记录，经内部 `UWAI v1` 二进制 IPC 送入工作线程，不得用绘图/预览数据代替。分析 CSV 是独立格式，不修改原始 CSV；未知单位不猜测，排除项必须计数，源文件保持不变。
+- 真实 LIS2MDL 分析映射须修正原生左手性；默认候选不代表实板验证。校准不能替代轴映射。未校准调试、合成数据、独立断段必须明确标注；算法参数和校准随报告导出。
 
 ## 配置与持久化
 
@@ -60,6 +63,8 @@ Rust DTO 使用 camelCase 输出到 TypeScript。修改字段时同步 `zjc-log`
 ```powershell
 npm ci
 npm run build
+npm run test:analysis
+node --test tests/status-poller.test.mjs
 cargo test --workspace
 cargo fmt --all -- --check
 npm run tauri build -- --debug --no-bundle

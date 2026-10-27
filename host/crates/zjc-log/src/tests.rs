@@ -413,3 +413,83 @@ fn warnings_are_bounded_and_conflicting_metadata_disables_calibration() {
     assert!(view.preview[0].x.is_none());
     assert!(view.warnings.iter().any(|w| w.contains("冲突")));
 }
+
+fn packet_header(packet: &[u8]) -> (serde_json::Value, usize) {
+    assert_eq!(&packet[..4], b"UWAI");
+    assert_eq!(u32_at(packet, 4), 1);
+    let len = u32_at(packet, 8) as usize;
+    let header = serde_json::from_slice(&packet[16..16 + len]).unwrap();
+    assert_eq!(packet.len(), 16 + len + u32_at(packet, 12) as usize * 20);
+    (header, 16 + len)
+}
+
+#[test]
+fn analysis_packet_preserves_all_samples_and_metadata_without_plot_decimation() {
+    let mut bytes = metadata_v2(1, 1_793_059_200_000, 1).to_vec();
+    let mut records = Vec::new();
+    for i in 0..5000u32 {
+        records.extend(vector(2, i * 1000, [i as i16, -2, 3]));
+    }
+    for (i, payload) in records.chunks(19 * 12).enumerate() {
+        bytes.extend(make_page(
+            1,
+            1,
+            i as u32 + 1,
+            payload,
+            (payload.len() / 12) as u16,
+        ));
+    }
+    let view = decode(&bytes, 997.0, Some(1)).unwrap();
+    assert!(view.series[0].points.len() <= 2000);
+    assert!(view.preview.len() <= 200);
+    let packet = analysis_packet(&bytes, 1).unwrap();
+    let (header, start) = packet_header(&packet);
+    assert_eq!(header["counts"], serde_json::json!([0, 5000, 0]));
+    assert_eq!(header["utcStartMs"], 1_793_059_200_000u64);
+    assert_eq!(header["sourceCrc32"], format!("{:08x}", crc32(&bytes)));
+    assert_eq!(u32_at(&packet, 12), 5000);
+    assert_eq!(packet[start], 2);
+    assert_eq!(packet[start + 1], 5);
+    let end = start + 4999 * 20;
+    assert_eq!(u32_at(&packet, end + 4), 4_999_000);
+    let value = f32::from_le_bytes(packet[end + 8..end + 12].try_into().unwrap());
+    assert!((value - 4999.0 * 2000.0 / 32768.0).abs() < 0.001);
+}
+
+#[test]
+fn analysis_packet_isolates_sessions_and_excludes_abnormal_times_without_changing_raw_csv() {
+    let mut bytes = metadata(1, 24, 2000).to_vec();
+    let samples = [
+        vector(1, 0, [0, 0, 1365]),
+        vector(3, 700_000_000, [1, 2, 3]),
+    ]
+    .concat();
+    bytes.extend(make_page(1, 1, 1, &samples, 2));
+    bytes.extend(metadata(2, 24, 2000));
+    bytes.extend(make_page(1, 2, 1, &vector(2, 0, [100, 0, 0]), 1));
+    let before = bytes.clone();
+    let packet = analysis_packet(&bytes, 1).unwrap();
+    let (header, _) = packet_header(&packet);
+    assert_eq!(header["session"], 1);
+    assert_eq!(header["counts"], serde_json::json!([1, 0, 0]));
+    assert_eq!(header["invalidTime"], 1);
+    let mut csv = Vec::new();
+    write_csv(&bytes, 997.0, Some(1), &mut csv).unwrap();
+    assert!(String::from_utf8(csv).unwrap().contains("700000000"));
+    assert_eq!(bytes, before);
+    assert!(analysis_packet(&bytes, 99).is_err());
+}
+
+#[test]
+fn analysis_packet_does_not_guess_unknown_imu_units() {
+    let samples = [
+        vector(1, 0, [1, 2, 3]),
+        vector(2, 1, [1, 2, 3]),
+        vector(3, 2, [1, 2, 3]),
+    ]
+    .concat();
+    let bytes = make_page(1, 1, 1, &samples, 3);
+    let (header, _) = packet_header(&analysis_packet(&bytes, 1).unwrap());
+    assert_eq!(header["counts"], serde_json::json!([0, 0, 1]));
+    assert_eq!(header["unknownUnits"], 2);
+}
