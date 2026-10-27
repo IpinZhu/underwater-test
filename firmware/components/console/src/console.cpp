@@ -1,4 +1,5 @@
 #include "uw/console.hpp"
+#include "uw/utc.hpp"
 namespace uw {
 namespace {
 bool equal(const char *a, const char *b) { return std::strcmp(a, b) == 0; }
@@ -33,6 +34,21 @@ Command parse_command(const char *line) {
         return {CommandType::help};
     if (equal(line, "info"))
         return {CommandType::info};
+    if (equal(line, "time"))
+        return {CommandType::time};
+    if (std::strncmp(line, "time set ", 9) == 0) {
+        const auto *p = line + 9;
+        Command out{CommandType::time_set};
+        if (!*p)
+            return {};
+        while (*p) {
+            if (*p < '0' || *p > '9' || out.utc_ms > (utc_max_ms - 1 - (*p - '0')) / 10)
+                return {};
+            out.utc_ms = out.utc_ms * 10 + static_cast<unsigned>(*p - '0');
+            ++p;
+        }
+        return out.utc_ms >= utc_min_ms ? out : Command{};
+    }
     if (equal(line, "config"))
         return {CommandType::config};
     if (equal(line, "config save"))

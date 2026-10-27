@@ -6,6 +6,49 @@
 #include UW_CUBEMX_MAIN
 #undef main
 extern void uw_board_gpio_init(void);
+int uw_generated_rtc_initialize(void) {
+    if (!(RCC->CSR & RCC_CSR_LSIRDY)) {
+        RCC->CSR |= RCC_CSR_LSION;
+        const uint32_t start = HAL_GetTick();
+        while (!(RCC->CSR & RCC_CSR_LSIRDY) && HAL_GetTick() - start < 10u) {}
+        if (!(RCC->CSR & RCC_CSR_LSIRDY))
+            return 0;
+    }
+    RCC_PeriphCLKInitTypeDef peripheral = {0};
+    peripheral.PeriphClockSelection = RCC_PERIPHCLK_RTC;
+    peripheral.RTCClockSelection = RCC_RTCCLKSOURCE_LSI;
+    if (HAL_RCCEx_PeriphCLKConfig(&peripheral) != HAL_OK)
+        return 0;
+    __HAL_RCC_RTC_ENABLE();
+    hrtc.Instance = RTC;
+    hrtc.Init.HourFormat = RTC_HOURFORMAT_24;
+    hrtc.Init.AsynchPrediv = 127;
+    hrtc.Init.SynchPrediv = 249; /* Nominal LSI 32 kHz / 128 / 250 = 1 Hz. */
+    hrtc.Init.OutPut = RTC_OUTPUT_DISABLE;
+    hrtc.Init.OutPutRemap = RTC_OUTPUT_REMAP_NONE;
+    hrtc.Init.OutPutPolarity = RTC_OUTPUT_POLARITY_HIGH;
+    hrtc.Init.OutPutType = RTC_OUTPUT_TYPE_OPENDRAIN;
+    hrtc.State = HAL_RTC_STATE_READY; /* Clock is set above; bypass generated fatal-error MSP. */
+    if (HAL_RTC_Init(&hrtc) != HAL_OK)
+        return 0;
+    if ((RTC->PRER & RTC_PRER_PREDIV_S) != 249u ||
+        ((RTC->PRER & RTC_PRER_PREDIV_A) >> RTC_PRER_PREDIV_A_Pos) != 127u) {
+        __HAL_RTC_WRITEPROTECTION_DISABLE(&hrtc);
+        RTC->ISR |= RTC_ISR_INIT;
+        const uint32_t started = HAL_GetTick();
+        while (!(RTC->ISR & RTC_ISR_INITF) && HAL_GetTick() - started < 100u) {}
+        if (!(RTC->ISR & RTC_ISR_INITF)) {
+            __HAL_RTC_WRITEPROTECTION_ENABLE(&hrtc);
+            return 0;
+        }
+        RTC->PRER = (127u << RTC_PRER_PREDIV_A_Pos) | 249u;
+        RTC->ISR &= ~RTC_ISR_INIT;
+        __HAL_RTC_WRITEPROTECTION_ENABLE(&hrtc);
+        if (HAL_RTC_WaitForSynchro(&hrtc) != HAL_OK)
+            return 0;
+    }
+    return 1;
+}
 void uw_generated_initialize(void) {
     HAL_Init();
     SystemClock_Config();

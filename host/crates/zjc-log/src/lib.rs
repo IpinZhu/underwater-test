@@ -6,6 +6,8 @@ pub const MAX_LOG_BYTES: usize = 33_550_336;
 const PAGE_SIZE: usize = 256;
 const MAX_POINTS: usize = 2000;
 const WARNING_LIMIT: usize = 32;
+const MIN_UTC_MS: u64 = 1_577_836_800_000;
+const MAX_UTC_MS: u64 = 4_102_444_800_000;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -29,6 +31,7 @@ pub struct LogRow {
     pub session: u32,
     pub kind: String,
     pub time_us: u32,
+    pub utc_ms: Option<u64>,
     pub flags: u8,
     pub raw_x: Option<i16>,
     pub raw_y: Option<i16>,
@@ -48,6 +51,7 @@ pub struct LogRow {
 #[serde(rename_all = "camelCase")]
 pub struct LogView {
     pub selected_session: Option<u32>,
+    pub utc_start_ms: Option<u64>,
     pub sessions: Vec<u32>,
     pub record_count: usize,
     pub valid_pages: usize,
@@ -91,6 +95,7 @@ struct Metadata {
     gyro_range: u16,
     surface_pa: i32,
     coefficients: [u16; 8],
+    utc_start_ms: Option<u64>,
 }
 
 struct Scan {
@@ -108,6 +113,33 @@ fn u16_at(data: &[u8], offset: usize) -> u16 {
 
 fn u32_at(data: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap())
+}
+
+fn u64_at(data: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes(data[offset..offset + 8].try_into().unwrap())
+}
+
+fn utc_iso(utc_ms: u64) -> String {
+    let day = (utc_ms / 86_400_000) as i64;
+    let millis = utc_ms % 86_400_000;
+    let z = day + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let date = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    year += i64::from(month <= 2);
+    let seconds = millis / 1000;
+    format!(
+        "{year:04}-{month:02}-{date:02}T{:02}:{:02}:{:02}.{:03}Z",
+        seconds / 3600,
+        seconds % 3600 / 60,
+        seconds % 60,
+        millis % 1000
+    )
 }
 
 fn crc32(bytes: &[u8]) -> u32 {
@@ -169,12 +201,32 @@ fn scan(data: &[u8], density: f64) -> Result<Scan, String> {
         result.valid_pages += 1;
         let session = u32_at(page, 12);
         if page[5] == 0 {
-            let metadata = if u16_at(page, 16) >= 44 && &page[20..28] == b"UWCFG001" {
+            let size = usize::from(u16_at(page, 16));
+            let signature = &page[20..28];
+            let metadata = if size >= 44
+                && (signature == b"UWCFG001" || (signature == b"UWCFG002" && size >= 61))
+            {
+                let utc_start_ms = if signature == b"UWCFG002" {
+                    let epoch = u64_at(page, 72);
+                    if page[80] == 1 && (MIN_UTC_MS..MAX_UTC_MS).contains(&epoch) {
+                        Some(epoch)
+                    } else {
+                        if page[80] != 0 || epoch != 0 {
+                            result.warnings.add(format!(
+                                "会话 {session} 的 UTC 标志或时间范围无效；不生成绝对时间。"
+                            ));
+                        }
+                        None
+                    }
+                } else {
+                    None
+                };
                 Some(Metadata {
                     acceleration_range: u16_at(page, 36),
                     gyro_range: u16_at(page, 38),
                     surface_pa: u32_at(page, 40) as i32,
                     coefficients: std::array::from_fn(|i| u16_at(page, 48 + 2 * i)),
+                    utc_start_ms,
                 })
             } else {
                 result.warnings.add(format!(
@@ -263,6 +315,11 @@ fn row(record: &[u8], session: u32, metadata: Option<&Option<Metadata>>, density
         session,
         kind,
         time_us: u32_at(record, 2),
+        utc_ms: metadata
+            .and_then(|meta| meta.as_ref())
+            .and_then(|meta| meta.utc_start_ms)
+            .filter(|_| u32_at(record, 2) <= 600_000_000)
+            .map(|start| start + u64::from(u32_at(record, 2) / 1000)),
         flags: record[1],
         raw_x: None,
         raw_y: None,
@@ -428,6 +485,17 @@ pub fn decode(data: &[u8], density: f64, session: Option<u32>) -> Result<LogView
     let mut preview = Vec::new();
     let mut sampled: BTreeMap<String, (String, String, Sampler)> = BTreeMap::new();
     let metadata = selected.and_then(|s| scan.metadata.get(&s));
+    let utc_start_ms = metadata
+        .and_then(|meta| meta.as_ref())
+        .and_then(|meta| meta.utc_start_ms);
+    if utc_start_ms.is_none() && record_count > 0 {
+        scan.warnings
+            .add("所选会话未校准 UTC 或元数据无效；不生成绝对时间，请使用相对 time_us。");
+    } else if utc_start_ms.is_some() {
+        scan.warnings.add(
+            "UTC 由上位机校准的会话起点推算；内部时钟会漂移，毫秒显示精度不等于校时或采样精度。",
+        );
+    }
     if metadata.is_none() && record_count > 0 {
         scan.warnings.add("缺少所选会话的元数据；向量按 v1 固定量程（±24 g、±2000 deg/s）换算，压力仅保留 D1/D2。");
     }
@@ -499,7 +567,7 @@ pub fn decode(data: &[u8], density: f64, session: Option<u32>) -> Result<LogView
         Ok(())
     })?;
     if estimated {
-        scan.warnings.add("部分采样时间是估计值（flags bit0）；微秒分辨率不代表微秒精度，时间是会话相对时间而非 UTC。");
+        scan.warnings.add("部分采样时间是估计值（flags bit0）；微秒分辨率不代表微秒精度。time_us 始终是会话相对时间，UTC 列由校时锚点推算。");
     }
     if overflow || diagnostic_loss {
         scan.warnings
@@ -520,6 +588,7 @@ pub fn decode(data: &[u8], density: f64, session: Option<u32>) -> Result<LogView
     }
     Ok(LogView {
         selected_session: selected,
+        utc_start_ms,
         sessions: scan.sessions,
         record_count,
         valid_pages: scan.valid_pages,
@@ -546,7 +615,7 @@ pub fn write_csv<W: Write>(
 ) -> Result<(), String> {
     let scan = scan(data, density)?;
     let selected = selected_session(&scan, session)?;
-    writer.write_all(b"\xef\xbb\xbfsession,type,time_us,flags,raw_x,raw_y,raw_z,x,y,z,units,d1,d2,pressure_pa,temperature_c,depth_m\r\n")
+    writer.write_all(b"\xef\xbb\xbfsession,type,time_us,flags,raw_x,raw_y,raw_z,x,y,z,units,d1,d2,pressure_pa,temperature_c,depth_m,utc_ms,utc_iso\r\n")
         .map_err(|e| e.to_string())?;
     fn field<T: ToString>(value: Option<T>) -> String {
         value.map_or_else(String::new, |v| v.to_string())
@@ -554,7 +623,7 @@ pub fn write_csv<W: Write>(
     visit_rows(data, selected, &scan.metadata, density, |_, row| {
         writeln!(
             writer,
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\r",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\r",
             row.session,
             row.kind,
             row.time_us,
@@ -571,6 +640,8 @@ pub fn write_csv<W: Write>(
             field(row.pressure_pa),
             field(row.temperature_c),
             field(row.depth_m),
+            field(row.utc_ms),
+            field(row.utc_ms.map(utc_iso)),
         )
         .map_err(|e| e.to_string())
     })?;
@@ -600,7 +671,11 @@ pub fn demo_log() -> Vec<u8> {
     let mut sequence = 0;
     for session in [1, 2] {
         let mut metadata = [0u8; 64];
-        metadata[..8].copy_from_slice(b"UWCFG001");
+        metadata[..8].copy_from_slice(if session == 1 {
+            b"UWCFG001"
+        } else {
+            b"UWCFG002"
+        });
         for (offset, value) in [
             (8, 1600u16),
             (10, 1000),
@@ -616,6 +691,10 @@ pub fn demo_log() -> Vec<u8> {
             metadata[28 + 2 * i..30 + 2 * i].copy_from_slice(&coefficient.to_le_bytes());
         }
         metadata[48..52].copy_from_slice(&2000u32.to_le_bytes());
+        if session == 2 {
+            metadata[52..60].copy_from_slice(&1_793_059_200_000u64.to_le_bytes());
+            metadata[60] = 1;
+        }
         log.extend(make_page(0, session, sequence, &metadata, 0));
         sequence += 1;
         let mut payload = Vec::new();

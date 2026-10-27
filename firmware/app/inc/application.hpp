@@ -8,6 +8,7 @@
 #include "uw/recording.hpp"
 #include "uw/console.hpp"
 #include "uw/settings.hpp"
+#include "uw/utc.hpp"
 namespace uw {
 class Application {
 public:
@@ -19,11 +20,14 @@ private:
     void background();
     void report();
     void report_settings();
+    void report_time();
     bool settings_ready() const;
     void start();
     void flash_test();
     void text(const char *s) { serial_.write(s); }
     board::StmClock clock_;
+    board::StmRtc rtc_;
+    UtcClock utc_{rtc_, clock_};
     board::StmSpi acc_bus_{GPIOA, GPIO_PIN_4}, gyro_bus_{GPIOB, GPIO_PIN_0}, flash_bus_{GPIOB, GPIO_PIN_1};
     board::StmI2c mag_bus_{config::magnetometer_address}, pressure_bus_{config::pressure_address};
     Bmi088 imu_{acc_bus_, gyro_bus_, clock_};

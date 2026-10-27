@@ -3,7 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { Download, Table2, ChartLine, MoveHorizontal } from 'lucide-vue-next';
 import type { Point, Series } from './api';
 
-const props = defineProps<{ series: Series[]; title: string; from: number; to: number; dark: boolean; simulated: boolean; session: number | null }>();
+const props = defineProps<{ series: Series[]; title: string; from: number; to: number; dark: boolean; simulated: boolean; session: number | null; utcStartMs: number | null }>();
 const canvas = ref<HTMLCanvasElement>();
 const table = ref(false), textured = ref(true), tablePage = ref(0), hoverTime = ref<number | null>(null);
 const hoverPosition = ref(50);
@@ -25,6 +25,11 @@ function reduce(points: Point[]): Point[] {
 const visible = computed(() => props.series.map(s => ({ ...s, points: reduce(s.points.filter(p => Number.isFinite(p.time) && Number.isFinite(p.value) && p.time >= props.from && p.time <= props.to).sort((a, b) => a.time - b.time)) })));
 const count = computed(() => visible.value.reduce((total, s) => total + s.points.length, 0));
 const unit = computed(() => props.series[0]?.unit ?? '');
+const utcLabel = computed(() => props.utcStartMs === null || !Number.isFinite(props.utcStartMs) ? '无 UTC 锚点' : new Date(props.utcStartMs).toISOString().slice(0, 19) + 'Z（粗略）');
+function utcAt(time: number | null): string | null {
+  if (props.utcStartMs === null || !Number.isFinite(props.utcStartMs) || time === null || !Number.isFinite(time) || time < 0 || time > 600) return null;
+  return new Date(props.utcStartMs + time * 1000).toISOString().slice(0, 19) + 'Z（粗略）';
+}
 function nearest(points: Point[], time: number): Point | undefined {
   if (!points.length) return undefined;
   let low = 0, high = points.length - 1;
@@ -140,11 +145,11 @@ watch([visible, () => props.dark, textured, () => props.title], () => { tablePag
     <div class="card-heading"><div class="section-title"><ChartLine :size="18"/><strong>{{title}}</strong><span class="subtle-tag">{{unit}}</span></div>
       <div class="heading-actions"><button :disabled="!count" class="text-button" @click="table=!table"><Table2 v-if="!table" :size="15"/><ChartLine v-else :size="15"/>{{table?'图表':'表格'}}</button><button class="text-button" :disabled="!count" @click="exportPng"><Download :size="15"/>PNG</button></div>
     </div>
-    <div class="chart-meta"><div v-if="series.length>1" class="legend"><span v-for="(s,i) in series" :key="s.key"><i :class="'series-'+(i+1)"></i>{{s.label}}</span></div><span v-else class="chart-description">{{series[0]?.label || title}}</span><label class="check-label"><input type="checkbox" v-model="textured">区分线型</label></div>
+    <div class="chart-meta"><div v-if="series.length>1" class="legend"><span v-for="(s,i) in series" :key="s.key"><i :class="'series-'+(i+1)"></i>{{s.label}}</span></div><span v-else class="chart-description">{{series[0]?.label || title}}</span><span class="chart-utc">UTC {{utcLabel}}</span><label class="check-label"><input type="checkbox" v-model="textured">区分线型</label></div>
     <div v-show="!table" class="plot-wrap">
       <canvas ref="canvas" class="signal-canvas" tabindex="0" :aria-label="`${title}，单位${unit}，方向键逐点查看，Home和End跳至首尾`" @pointermove="pointer" @pointerleave="hoverTime=null;draw()" @keydown="keyboard" @focus="selectTime(from)" @blur="hoverTime=null;draw()"></canvas>
       <div v-if="!count" class="chart-empty"><MoveHorizontal :size="28"/><strong>此范围暂无数据</strong><span>读取日志后选择会话、信号与时间范围</span></div>
-      <div v-if="hoverTime!==null && count" class="chart-tooltip" :style="{left:hoverPosition+'%'}" aria-live="polite"><span>{{number(hoverTime)}} s</span><div v-for="h in hovered" :key="h.index"><i :class="'series-'+(h.index+1)"></i><strong>{{h.point?number(h.point.value):'—'}} {{unit}}</strong><span>{{h.label}}</span></div></div>
+      <div v-if="hoverTime!==null && count" class="chart-tooltip" :style="{left:hoverPosition+'%'}" aria-live="polite"><span>{{number(hoverTime)}} s<span v-if="utcAt(hoverTime)"> · {{utcAt(hoverTime)}}</span></span><div v-for="h in hovered" :key="h.index"><i :class="'series-'+(h.index+1)"></i><strong>{{h.point?number(h.point.value):'—'}} {{unit}}</strong><span>{{h.label}}</span></div></div>
     </div>
     <div v-if="table" class="chart-table"><table><thead><tr><th>相对时间 / s</th><th v-for="s in series" :key="s.key">{{s.label}} / {{s.unit}}</th></tr></thead><tbody><tr v-for="row in tableRows" :key="row.time"><td>{{number(row.time)}}</td><td v-for="(value,i) in row.values" :key="i">{{value===null?'—':number(value)}}</td></tr><tr v-if="!tableRows.length"><td :colspan="series.length+1">此范围暂无数据</td></tr></tbody></table><div class="table-pagination"><button :disabled="tablePage===0" @click="tablePage--">上一页</button><span>{{tablePage+1}} / {{tablePages}}</span><button :disabled="tablePage>=tablePages-1" @click="tablePage++">下一页</button></div></div>
     <div class="chart-footer"><span>{{count.toLocaleString()}} 个显示点 · 每通道最多 2,000 点</span><span>显示降采样不影响 CSV · 时间为估计值</span></div>

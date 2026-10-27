@@ -2,6 +2,7 @@
 #include <new>
 namespace {
 volatile std::uint32_t acc_time{}, gyr_time{}, acc_count{}, gyr_count{};
+bool rtc_ready{};
 std::array<std::uint8_t, 2048> tx_ring{};
 volatile std::uint32_t tx_head{}, tx_tail{}, tx_inflight{};
 uw::Status status(HAL_StatusTypeDef s) {
@@ -36,6 +37,7 @@ extern "C" void uw_board_gpio_init(void) {
 namespace uw::board {
 void initialize() {
     uw_generated_initialize();
+    rtc_ready = uw_generated_rtc_initialize() != 0;
     __HAL_RCC_TIM2_CLK_ENABLE();
     TIM2->CR1 = 0;
     TIM2->PSC = HAL_RCC_GetPCLK1Freq() / 1000000u - 1;
@@ -51,6 +53,44 @@ void initialize() {
     HAL_NVIC_EnableIRQ(USART1_IRQn);
 }
 std::uint32_t StmClock::micros() const { return TIM2->CNT; }
+bool StmRtc::set(const UtcCalendar &date) {
+    if (!rtc_ready)
+        return false;
+    std::uint64_t seconds{};
+    if (!utc_from_calendar(date, seconds))
+        return false;
+    RTC_DateTypeDef day{};
+    day.Year = static_cast<std::uint8_t>(date.year - 2000);
+    day.Month = date.month;
+    day.Date = date.day;
+    day.WeekDay = static_cast<std::uint8_t>((seconds / 86400 + 3) % 7 + 1);
+    RTC_TimeTypeDef time{};
+    time.Hours = date.hour;
+    time.Minutes = date.minute;
+    time.Seconds = date.second;
+    if (HAL_RTC_SetDate(&hrtc, &day, RTC_FORMAT_BIN) != HAL_OK ||
+        HAL_RTC_SetTime(&hrtc, &time, RTC_FORMAT_BIN) != HAL_OK ||
+        HAL_RTC_WaitForSynchro(&hrtc) != HAL_OK) {
+        rtc_ready = false;
+        return false;
+    }
+    return true;
+}
+bool StmRtc::read(UtcCalendar &date, std::uint16_t &ticks) {
+    if (!rtc_ready)
+        return false;
+    RTC_TimeTypeDef time{};
+    RTC_DateTypeDef day{};
+    if (HAL_RTC_GetTime(&hrtc, &time, RTC_FORMAT_BIN) != HAL_OK ||
+        HAL_RTC_GetDate(&hrtc, &day, RTC_FORMAT_BIN) != HAL_OK || time.SubSeconds > 249u) {
+        rtc_ready = false;
+        return false;
+    }
+    date = {static_cast<std::uint16_t>(2000u + day.Year), day.Month, day.Date,
+            time.Hours, time.Minutes, time.Seconds};
+    ticks = static_cast<std::uint16_t>(249u - time.SubSeconds);
+    return true;
+}
 Edges edges() {
     const auto mask = __get_PRIMASK();
     __disable_irq();

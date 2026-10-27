@@ -6,19 +6,20 @@ export interface DeviceStatus {
   dropped: number; fifoLoss: number; ioErrors: number; supplyMv: number; error: number;
 }
 export interface Endpoint { id: string; name: string; kind: string }
-export interface Connection { parameters: Parameters; status: DeviceStatus; simulated: boolean }
+export interface TimeStatus { valid: boolean; utcMs: number | null }
+export interface Connection { parameters: Parameters; status: DeviceStatus; timeStatus: TimeStatus; simulated: boolean }
 export interface ControlResult { message: string; status: DeviceStatus; parameters: Parameters }
 export interface Point { time: number; value: number }
 export interface Series { key: string; label: string; unit: string; points: Point[] }
 export interface LogRow {
-  session: number; kind: string; timeUs: number; flags: number;
+  session: number; kind: string; timeUs: number; utcMs: number | null; flags: number;
   rawX: number | null; rawY: number | null; rawZ: number | null;
   x: number | null; y: number | null; z: number | null; units: string | null;
   d1: number | null; d2: number | null; pressurePa: number | null;
   temperatureC: number | null; depthM: number | null;
 }
 export interface LogView {
-  selectedSession: number | null; sessions: number[]; recordCount: number;
+  selectedSession: number | null; sessions: number[]; recordCount: number; utcStartMs: number | null;
   validPages: number; rejectedPages: number; warnings: string[]; series: Series[]; preview: LogRow[];
 }
 export interface Progress { received: number; total: number }
@@ -31,6 +32,7 @@ let downloaded = false;
 let downloadGeneration = 0;
 let startedAt: number | null = null;
 let stoppingUntil = 0;
+let timeAnchor: { utcMs: number; at: number } | null = null;
 let status: DeviceStatus = {
   state: 'idle', session: 2, end: 256 * 780, committed: 0, queued: 0,
   dropped: 0, fifoLoss: 0, ioErrors: 0, supplyMv: 3910, error: 0,
@@ -71,7 +73,7 @@ function simulatedRows(density: number, session: number | null): LogRow[] {
     for (let i = 0; i <= 1200; i++) {
       const t = i / 20;
       const empty = (): LogRow => ({
-        session: id, kind: '', timeUs: Math.round(t * 1e6), flags: 5,
+        session: id, kind: '', timeUs: Math.round(t * 1e6), utcMs: null, flags: 5,
         rawX: null, rawY: null, rawZ: null, x: null, y: null, z: null,
         units: null, d1: null, d2: null, pressurePa: null, temperatureC: null, depthM: null,
       });
@@ -102,10 +104,15 @@ function simulatedRows(density: number, session: number | null): LogRow[] {
   }
   return rows;
 }
+function simulatedUtcStart(session: number | null): number | null {
+  return (session ?? 2) === 2 && timeAnchor !== null ? timeAnchor.utcMs : null;
+}
 function simulatedView(density: number, session: number | null): LogView {
   if (!downloaded) throw new Error('请先读取模拟日志');
   const selected = session ?? 2;
   const rows = simulatedRows(density, selected);
+  const utcStartMs = simulatedUtcStart(selected);
+  if (utcStartMs !== null) for (const row of rows) row.utcMs = utcStartMs + Math.round(row.timeUs / 1000);
   const series: Series[] = [];
   const names: Record<string, string> = { acceleration: '加速度', gyro: '角速度', magnetic: '地磁', voltage: '系统电压', diagnostics: '诊断' };
   for (const kind of ['acceleration', 'gyro', 'magnetic', 'voltage', 'diagnostics']) {
@@ -120,8 +127,10 @@ function simulatedView(density: number, session: number | null): LogView {
   ] as const) {
     series.push({ key: `pressure.${key}`, label, unit, points: rows.filter(r => r.session === selected && r.kind === 'pressure').map(r => ({ time: r.timeUs / 1e6, value: r[field]! })) });
   }
-  return { selectedSession: selected, sessions: [1, 2], recordCount: rows.length, validPages: 780, rejectedPages: 0,
-    warnings: ['模拟数据，仅用于验证操作流程；不是设备实测记录。', '时间为相对会话起点的估计时间，不含 UTC 日期。'], series, preview: rows.slice(0, 150) };
+  const warnings = ['模拟数据，仅用于验证操作流程；不是设备实测记录。', '时间为相对会话起点的估计时间；UTC 仅在手动校时后对模拟会话 2 演示，不代表真实 RTC。'];
+  if (utcStartMs === null && selected === 2) warnings.push('模拟会话 2 尚未校时，因此没有 UTC 锚点。');
+  return { selectedSession: selected, sessions: [1, 2], recordCount: rows.length, utcStartMs, validPages: 780, rejectedPages: 0,
+    warnings, series, preview: rows.slice(0, 150) };
 }
 function validateView(density: number, session: number | null) {
   if (!Number.isFinite(density) || density < 1 || density > 2000) throw new Error('水密度应在 1–2000 kg/m³ 之间');
@@ -136,16 +145,30 @@ export const api = {
   async connect(port: string, simulated: boolean): Promise<Connection> {
     if (desktop) return invoke('connect_device', { port, simulated });
     if (!simulated) throw new Error('浏览器模式无法连接真实串口，请启动桌面应用');
-    connected = true;
-    return { parameters: { ...params }, status: simulatedStatus(), simulated: true };
+    connected = true; timeAnchor = null;
+    return { parameters: { ...params }, status: simulatedStatus(), timeStatus: { valid: false, utcMs: null }, simulated: true };
   },
   async disconnect() {
     if (desktop) return invoke<void>('disconnect');
-    connected = false; ++downloadGeneration;
+    connected = false; timeAnchor = null; ++downloadGeneration;
   },
   async status(): Promise<DeviceStatus> {
     if (desktop) return invoke('device_status');
     requireConnection(); return simulatedStatus();
+  },
+  async timeStatus(): Promise<TimeStatus> {
+    if (desktop) return invoke('time_status');
+    requireConnection();
+    return timeAnchor === null ? { valid: false, utcMs: null }
+      : { valid: true, utcMs: timeAnchor.utcMs + Math.round(performance.now() - timeAnchor.at) };
+  },
+  async syncTime(): Promise<TimeStatus> {
+    if (desktop) return invoke('sync_time');
+    assertIdle();
+    const utcMs = Date.now();
+    if (utcMs < 1577836800000 || utcMs >= 4102444800000) throw new Error('请先校准电脑系统时间至 2020–2099 年');
+    timeAnchor = { utcMs, at: performance.now() };
+    return { valid: true, utcMs };
   },
   async read(): Promise<Parameters> {
     if (desktop) return invoke('read_parameters');
@@ -188,7 +211,7 @@ export const api = {
   },
   async cancel() {
     if (desktop) return invoke<void>('cancel_download');
-    ++downloadGeneration; connected = false;
+    ++downloadGeneration; connected = false; timeAnchor = null;
   },
   async load(bytes: Uint8Array): Promise<LogView> {
     if (!desktop) throw new Error('原始日志解析需要桌面应用');
@@ -205,9 +228,12 @@ export const api = {
     if (desktop) return invoke('export_csv', { density, session });
     if (!downloaded) throw new Error('请先读取模拟日志');
     const fields: (keyof LogRow)[] = ['session', 'kind', 'timeUs', 'flags', 'rawX', 'rawY', 'rawZ', 'x', 'y', 'z', 'units', 'd1', 'd2', 'pressurePa', 'temperatureC', 'depthM'];
-    const headers = ['session', 'type', 'time_us', 'flags', 'raw_x', 'raw_y', 'raw_z', 'x', 'y', 'z', 'units', 'd1', 'd2', 'pressure_pa', 'temperature_c', 'depth_m'];
+    const headers = ['session', 'type', 'time_us', 'flags', 'raw_x', 'raw_y', 'raw_z', 'x', 'y', 'z', 'units', 'd1', 'd2', 'pressure_pa', 'temperature_c', 'depth_m', 'utc_ms', 'utc_iso'];
     const rows = simulatedRows(density, session ?? 2);
-    downloadText('zjc-simulated.csv', '﻿' + headers.join(',') + '\r\n' + rows.map(row => fields.map(field => row[field] ?? '').join(',')).join('\r\n'), 'text/csv;charset=utf-8');
+    const utcStartMs = simulatedUtcStart(session);
+    if (utcStartMs !== null) for (const row of rows) row.utcMs = utcStartMs + Math.round(row.timeUs / 1000);
+    const lines = rows.map(row => [...fields.map(field => row[field] ?? ''), row.utcMs ?? '', row.utcMs === null ? '' : new Date(row.utcMs).toISOString()].join(','));
+    downloadText('zjc-simulated.csv', '﻿' + headers.join(',') + '\r\n' + lines.join('\r\n'), 'text/csv;charset=utf-8');
     return true;
   },
   async saveRaw(): Promise<boolean> {

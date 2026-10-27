@@ -5,7 +5,7 @@ use tauri::{
     Manager, State,
 };
 use tokio::sync::{watch, Mutex as AsyncMutex};
-use zjc_device::{Config, Connection, ControlResult, Device, DeviceStatus, Parameters};
+use zjc_device::{Config, Connection, ControlResult, Device, DeviceStatus, Parameters, TimeStatus};
 use zjc_log::LogView;
 
 type Result<T> = std::result::Result<T, String>;
@@ -125,6 +125,28 @@ async fn device_status(state: State<'_, AppState>) -> Result<DeviceStatus> {
         .as_mut()
         .ok_or("设备未连接；请重新连接")?
         .status()
+        .await;
+    clear_fault(&mut guard).await;
+    result
+}
+#[tauri::command]
+async fn time_status(state: State<'_, AppState>) -> Result<TimeStatus> {
+    let mut guard = state.device.lock().await;
+    let result = guard
+        .as_mut()
+        .ok_or("设备未连接；请重新连接")?
+        .time_status()
+        .await;
+    clear_fault(&mut guard).await;
+    result
+}
+#[tauri::command]
+async fn sync_time(state: State<'_, AppState>) -> Result<TimeStatus> {
+    let mut guard = state.device.lock().await;
+    let result = guard
+        .as_mut()
+        .ok_or("设备未连接；请重新连接")?
+        .sync_time()
         .await;
     clear_fault(&mut guard).await;
     result
@@ -263,6 +285,8 @@ pub fn run() {
             write_parameters,
             save_parameters,
             device_status,
+            time_status,
+            sync_time,
             control,
             download_log,
             cancel_download,

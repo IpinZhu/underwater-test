@@ -26,6 +26,16 @@ fn metadata(session: u32, acceleration_range: u16, gyro_range: u16) -> [u8; 256]
     make_page(0, session, 0, &payload, 0)
 }
 
+fn metadata_v2(session: u32, utc_ms: u64, valid: u8) -> [u8; 256] {
+    let mut page = metadata(session, 24, 2000);
+    page[20..28].copy_from_slice(b"UWCFG002");
+    page[72..80].copy_from_slice(&utc_ms.to_le_bytes());
+    page[80] = valid;
+    let checksum = crc32(&page[..248]);
+    page[248..252].copy_from_slice(&checksum.to_le_bytes());
+    page
+}
+
 fn pressure_record(d1: u32, d2: u32) -> [u8; 12] {
     let mut record = [0u8; 12];
     record[0] = 4;
@@ -164,9 +174,10 @@ fn csv_has_bom_exact_columns_and_preserves_all_rows() {
     let csv = String::from_utf8(csv).unwrap();
     let lines: Vec<_> = csv.lines().collect();
     assert_eq!(lines.len(), 3601);
-    assert_eq!(lines[0].trim_start_matches('\u{feff}'), "session,type,time_us,flags,raw_x,raw_y,raw_z,x,y,z,units,d1,d2,pressure_pa,temperature_c,depth_m");
+    assert_eq!(lines[0].trim_start_matches('\u{feff}'), "session,type,time_us,flags,raw_x,raw_y,raw_z,x,y,z,units,d1,d2,pressure_pa,temperature_c,depth_m,utc_ms,utc_iso");
     assert!(lines[1..].iter().all(|l| l.starts_with("2,")));
-    assert!(lines[1..].iter().all(|l| l.split(',').count() == 16));
+    assert!(lines[1..].iter().all(|l| l.split(',').count() == 18));
+    assert!(lines[1].ends_with(",1793059200000,2026-10-27T00:00:00.000Z"));
     assert!(lines.iter().any(|l| l.contains(",pressure,")));
 }
 
@@ -249,8 +260,119 @@ fn demo_contains_two_valid_complete_sessions_and_all_channels() {
     assert_eq!(view.record_count, 3600);
     assert_eq!(view.rejected_pages, 0);
     assert_eq!(view.series.len(), 16);
+    assert_eq!(view.utc_start_ms, None);
+    let newer = decode(&demo_log(), 997.0, Some(2)).unwrap();
+    assert_eq!(newer.utc_start_ms, Some(1_793_059_200_000));
+    assert_eq!(newer.preview[0].utc_ms, newer.utc_start_ms);
+    assert!(view.warnings.iter().any(|w| w.contains("未校准 UTC")));
     assert!(view.series.iter().any(|s| s.key == "pressure.depth_m"));
     assert!(view.series.iter().any(|s| s.key == "diagnostics.z"));
+}
+
+#[test]
+fn calibrated_utc_stays_with_its_session_and_preserves_relative_time() {
+    let mut log = metadata(1, 24, 2000).to_vec();
+    log.extend(make_page(1, 1, 1, &vector(1, 1_234_567, [1, 2, 3]), 1));
+    log.extend(metadata_v2(2, 1_793_059_200_123, 1));
+    log.extend(make_page(1, 2, 3, &vector(1, 1_234_567, [4, 5, 6]), 1));
+    let old = decode(&log, 997.0, Some(1)).unwrap();
+    assert_eq!(old.utc_start_ms, None);
+    assert_eq!(old.preview[0].utc_ms, None);
+    assert_eq!(old.preview[0].time_us, 1_234_567);
+    let current = decode(&log, 997.0, Some(2)).unwrap();
+    assert_eq!(current.utc_start_ms, Some(1_793_059_200_123));
+    assert_eq!(current.preview[0].utc_ms, Some(1_793_059_201_357));
+    assert_eq!(current.preview[0].time_us, 1_234_567);
+    assert_eq!(current.series[0].points[0].time, 1.234567);
+    let mut csv = Vec::new();
+    write_csv(&log, 997.0, Some(2), &mut csv).unwrap();
+    let csv = String::from_utf8(csv).unwrap();
+    assert!(csv.contains("1.234567") || csv.contains(",1234567,"));
+    assert!(csv.contains("1793059201357,2026-10-27T00:00:01.357Z"));
+    let mut legacy_csv = Vec::new();
+    write_csv(&log, 997.0, Some(1), &mut legacy_csv).unwrap();
+    assert!(String::from_utf8(legacy_csv)
+        .unwrap()
+        .lines()
+        .nth(1)
+        .unwrap()
+        .ends_with(",,"));
+}
+
+#[test]
+fn invalid_utc_flags_bounds_and_conflicts_do_not_invent_absolute_time() {
+    for (epoch, flag) in [
+        (0, 0),
+        (1_793_059_200_123, 0),
+        (1_793_059_200_123, 2),
+        (MIN_UTC_MS - 1, 1),
+        (MAX_UTC_MS, 1),
+    ] {
+        let mut log = metadata_v2(1, epoch, flag).to_vec();
+        log.extend(make_page(1, 1, 1, &vector(1, 50_000, [1, 2, 3]), 1));
+        let view = decode(&log, 997.0, None).unwrap();
+        assert_eq!(view.utc_start_ms, None);
+        assert_eq!(view.preview[0].utc_ms, None);
+        assert!(view.warnings.iter().any(|w| w.contains("未校准 UTC")));
+    }
+    for epoch in [MIN_UTC_MS, MAX_UTC_MS - 1] {
+        let mut log = metadata_v2(1, epoch, 1).to_vec();
+        log.extend(make_page(1, 1, 1, &vector(1, 0, [1, 2, 3]), 1));
+        let view = decode(&log, 997.0, None).unwrap();
+        assert_eq!(view.utc_start_ms, Some(epoch));
+        assert_eq!(view.preview[0].utc_ms, Some(epoch));
+    }
+    let mut conflicting = metadata_v2(1, MIN_UTC_MS, 1).to_vec();
+    conflicting.extend(metadata_v2(1, MIN_UTC_MS + 1000, 1));
+    conflicting.extend(make_page(1, 1, 2, &vector(1, 50_000, [1, 2, 3]), 1));
+    let view = decode(&conflicting, 997.0, None).unwrap();
+    assert_eq!(view.utc_start_ms, None);
+    assert_eq!(view.preview[0].utc_ms, None);
+    assert!(view.warnings.iter().any(|w| w.contains("冲突")));
+    let mut broken = metadata_v2(1, MIN_UTC_MS, 1);
+    broken[80] = 0;
+    let mut log = broken.to_vec();
+    log.extend(make_page(1, 1, 1, &vector(1, 50_000, [1, 2, 3]), 1));
+    let view = decode(&log, 997.0, None).unwrap();
+    assert_eq!(view.utc_start_ms, None);
+    assert_eq!(view.rejected_pages, 1);
+}
+
+#[test]
+fn anomalous_relative_time_keeps_raw_but_never_fabricates_utc() {
+    let mut log = metadata_v2(1, MIN_UTC_MS, 1).to_vec();
+    log.extend(make_page(
+        1,
+        1,
+        1,
+        &[
+            vector(1, u32::MAX - 100, [1, 2, 3]),
+            vector(1, 12_345, [4, 5, 6]),
+        ]
+        .concat(),
+        2,
+    ));
+    let view = decode(&log, 997.0, None).unwrap();
+    assert_eq!(view.preview[0].time_us, u32::MAX - 100);
+    assert_eq!(view.preview[0].utc_ms, None);
+    assert_eq!(view.preview[1].utc_ms, Some(MIN_UTC_MS + 12));
+    assert!(view.warnings.iter().any(|w| w.contains("下溢")));
+    let mut csv = Vec::new();
+    write_csv(&log, 997.0, None, &mut csv).unwrap();
+    let text = String::from_utf8(csv).unwrap();
+    assert!(text
+        .lines()
+        .nth(1)
+        .unwrap()
+        .contains(&format!(",{},", u32::MAX - 100)));
+    assert!(text.lines().nth(1).unwrap().ends_with(",,"));
+}
+
+#[test]
+fn utc_calendar_conversion_handles_leap_and_century_boundaries() {
+    assert_eq!(utc_iso(1_577_836_800_000), "2020-01-01T00:00:00.000Z");
+    assert_eq!(utc_iso(1_583_020_799_999), "2020-02-29T23:59:59.999Z");
+    assert_eq!(utc_iso(4_102_444_799_999), "2099-12-31T23:59:59.999Z");
 }
 
 #[test]

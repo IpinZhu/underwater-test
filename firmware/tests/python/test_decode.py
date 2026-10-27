@@ -1,4 +1,7 @@
+import csv
+from datetime import datetime, timezone
 import importlib.util
+import io
 import struct
 import unittest
 import zlib
@@ -41,6 +44,48 @@ class DecodeTests(unittest.TestCase):
         row = list(decoder.records(page(1, 7, rec, 1)))[0]
         self.assertEqual(row["d1"], 1)
         self.assertNotIn("pressure_pa", row)
+
+    def test_utc_anchor_and_unsynced_sessions(self):
+        epoch_ms = int(datetime(2026, 10, 27, tzinfo=timezone.utc).timestamp() * 1000)
+        meta = bytearray(64)
+        meta[:8] = b"UWCFG002"
+        struct.pack_into("<Q", meta, 52, epoch_ms)
+        meta[60] = 1
+        rec = struct.pack("<BBIhhh", 1, 5, 1234567, 0, 0, 0)
+        first = list(decoder.records(page(0, 1, meta) + page(1, 1, rec, 1)))[0]
+        self.assertEqual(first["utc_ms"], epoch_ms + 1234)
+        self.assertEqual(first["utc_iso"], "2026-10-27T00:00:01.234Z")
+        meta[60] = 0
+        unsynced = list(decoder.records(page(0, 2, meta) + page(1, 2, rec, 1)))[0]
+        self.assertNotIn("utc_ms", unsynced)
+        meta[:8] = b"UWCFG001"
+        legacy = list(decoder.records(page(0, 3, meta) + page(1, 3, rec, 1)))[0]
+        self.assertNotIn("utc_iso", legacy)
+        output = io.StringIO()
+        writer = csv.DictWriter(output, decoder.FIELDS)
+        writer.writeheader()
+        writer.writerow(first)
+        self.assertTrue(output.getvalue().startswith("session,type,time_us,flags,"))
+        self.assertIn("utc_ms,utc_iso", output.getvalue())
+
+    def test_utc_not_invented_for_wrapped_relative_time(self):
+        meta = bytearray(64)
+        meta[:8] = b"UWCFG002"
+        struct.pack_into("<Q", meta, 52, 1793059200000)
+        meta[60] = 1
+        rec = struct.pack("<BBIhhh", 1, 5, 4294967200, 0, 0, 0)
+        row = list(decoder.records(page(0, 1, meta) + page(1, 1, rec, 1)))[0]
+        self.assertEqual(row["time_us"], 4294967200)
+        self.assertNotIn("utc_ms", row)
+
+    def test_invalid_utc_anchor_is_not_trusted(self):
+        meta = bytearray(64)
+        meta[:8] = b"UWCFG002"
+        struct.pack_into("<Q", meta, 52, 0)
+        meta[60] = 1
+        rec = struct.pack("<BBIhhh", 1, 5, 1000, 0, 0, 0)
+        row = list(decoder.records(page(0, 1, meta) + page(1, 1, rec, 1)))[0]
+        self.assertNotIn("utc_iso", row)
 
 if __name__ == "__main__":
     unittest.main()

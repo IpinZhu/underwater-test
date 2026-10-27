@@ -1,12 +1,15 @@
 #pragma once
 #include "uw/ports.hpp"
+#include "uw/utc.hpp"
 extern "C" {
 #include "main.h"
 extern SPI_HandleTypeDef hspi1;
 extern I2C_HandleTypeDef hi2c1;
 extern UART_HandleTypeDef huart1;
 extern ADC_HandleTypeDef hadc1;
+extern RTC_HandleTypeDef hrtc;
 void uw_generated_initialize(void);
+int uw_generated_rtc_initialize(void);
 }
 namespace uw::board {
 void initialize();
@@ -19,6 +22,11 @@ class StmClock final : public Clock {
 public:
     std::uint32_t micros() const override;
     void delay_ms(std::uint32_t ms) override { HAL_Delay(ms); }
+};
+class StmRtc final : public RtcPort {
+public:
+    bool set(const UtcCalendar &date) override;
+    bool read(UtcCalendar &date, std::uint16_t &ticks) override;
 };
 class StmSpi final : public SpiDevice {
 public:

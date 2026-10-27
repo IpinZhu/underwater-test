@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const native = process.argv.includes('--native');
-const port = native ? 9223 : Number(process.env.CDP_PORT || 9224);
+const port = native ? Number(process.env.CDP_PORT || 9223) : Number(process.env.CDP_PORT || 9224);
 const output = fileURLToPath(new URL('./artifacts/', import.meta.url));
 const targets = await fetch(`http://127.0.0.1:${port}/json`).then(r => r.json());
 const target = native
@@ -64,8 +64,18 @@ try {
   assert.match(await evaluate("document.querySelector('.environment').textContent"), native ? /DESKTOP/ : /浏览器/);
   await click('连接模拟器');
   await wait("document.querySelector('.connection-pill').classList.contains('online')");
+  await click('读取时间');
+  await wait("document.querySelector('.notice').textContent.includes('尚未校准')");
+  assert(await evaluate("document.querySelector('.session-card').textContent.includes('无 UTC')"));
+  await click('校准 UTC');
+  await wait("document.querySelector('.notice').textContent.includes('已校准')");
+  assert(!(await evaluate("document.querySelector('.session-card').textContent.includes('无 UTC')")));
   await click('读取设备日志');
   await wait("document.querySelector('.raw-preview') && !document.querySelector('.download-progress')");
+  await fill('.view-controls select', '2'); await click('应用视图');
+  await wait("document.querySelector('.notice').textContent.includes('会话与水密度已应用')");
+  await wait("!document.querySelector('.primary').disabled");
+  assert(!(await evaluate("document.querySelector('.view-controls').textContent.includes('无 UTC')")));
   assert.match(await evaluate("document.querySelector('.metric-value').textContent"), /[0-9]/);
   await shot('data');
   await click('表格');
@@ -124,6 +134,8 @@ try {
     assert(await evaluate("!!document.querySelector('.raw-preview')"), '取消下载应保留先前数据');
     const csv = await fs.readFile(path.join(output, 'zjc-simulated.csv'), 'utf8');
     assert.match(csv, /^﻿session,type,time_us,flags/);
+    assert.match(csv.split('\r\n')[0], /,utc_ms,utc_iso$/);
+    assert(csv.split('\r\n').slice(1).some(line => line.split(',')[16] !== '' && line.split(',')[17].endsWith('Z')), '已校时模拟会话应输出UTC');
     assert(csv.split('\r\n').length > 4000, 'CSV应包含全量记录而非预览');
   } else await click('断开设备');
   assert.equal(errors.length, 0, JSON.stringify(errors));

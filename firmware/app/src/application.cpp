@@ -10,6 +10,25 @@ Settings default_settings() {
 #endif
     return settings;
 }
+void append_u64(char *out, std::size_t capacity, std::uint64_t value) {
+    char digits[20]{};
+    unsigned count{};
+    do {
+        digits[count++] = static_cast<char>('0' + value % 10);
+        value /= 10;
+    } while (value && count < sizeof(digits));
+    const auto length = std::strlen(out);
+    for (unsigned i = 0; i < count && length + i + 1 < capacity; ++i)
+        out[length + i] = digits[count - 1 - i];
+}
+void finish_line(char *out, std::size_t capacity) {
+    const auto length = std::strlen(out);
+    if (length + 2 < capacity) {
+        out[length] = '\r';
+        out[length + 1] = '\n';
+        out[length + 2] = 0;
+    }
+}
 } // namespace
 bool Application::settings_ready() const {
     return !recorder_.busy() && !erasing_ && !dump_left_ && good(flash_status_) && good(settings_status_);
@@ -23,6 +42,15 @@ void Application::report_settings() {
     std::snprintf(out, sizeof(out), "UWCONFIG 1 duration_s=%lu autostart=%u surface_pa=%lu persisted=%u\r\n",
                   static_cast<unsigned long>(settings_.duration_s), unsigned(settings_.autostart),
                   static_cast<unsigned long>(settings_.surface_pa), unsigned(settings_store_.persisted(settings_)));
+    text(out);
+}
+void Application::report_time() {
+    std::uint64_t epoch_ms{};
+    const bool valid = utc_.read(epoch_ms);
+    char out[96]{};
+    std::snprintf(out, sizeof(out), "UWTIME 1 valid=%u utc_ms=", unsigned(valid));
+    append_u64(out, sizeof(out), epoch_ms);
+    finish_line(out, sizeof(out));
     text(out);
 }
 void Application::report() {
@@ -68,9 +96,9 @@ void Application::start() {
         text("ERR FIFO reset\r\n");
         return;
     }
-    // Metadata v1: ODRs, ranges, divider, native-axis declaration, MS5837 PROM and session origin.
+    // Metadata v2: v1 fields plus a session-start UTC anchor at offsets 52..60.
     std::uint8_t metadata[64]{};
-    std::memcpy(metadata, "UWCFG001", 8);
+    std::memcpy(metadata, "UWCFG002", 8);
     put16(metadata + 8, 1600);
     put16(metadata + 10, 1000);
     put16(metadata + 12, 100);
@@ -84,6 +112,7 @@ void Application::start() {
         put16(metadata + 28 + 2 * i, c[i]);
     metadata[44] = 0;           // 0 = unverified/native axes, never silently assert a board transform.
     put32(metadata + 48, 2000); // nominal voltage divider ratio in permille
+    utc_.anchor(metadata, session_start_);
     if (!good(recorder_.start(metadata, sizeof(metadata)))) {
         text("ERR recorder start; inspect status\r\n");
         return;
@@ -99,7 +128,7 @@ void Application::command(const Command &cmd) {
         return; // Do not interleave text with binary stream.
     switch (cmd.type) {
     case CommandType::help:
-        text("help | info | status | sensors | zero | start | stop | config | "
+        text("help | info | time | time set <utc_ms> | status | sensors | zero | start | stop | config | "
              "config set <duration_s> <autostart> <surface_pa> | config save | "
              "dump <address> <bytes> | erase YES | flash_test YES\r\n");
         break;
@@ -110,6 +139,17 @@ void Application::command(const Command &cmd) {
         text(out);
         break;
     }
+    case CommandType::time:
+        report_time();
+        break;
+    case CommandType::time_set:
+        if (erasing_ || recorder_.busy() || dump_left_)
+            text("ERR time sync requires idle\r\n");
+        else if (!utc_.set(cmd.utc_ms))
+            text("ERR RTC unavailable or invalid UTC\r\n");
+        else
+            report_time();
+        break;
     case CommandType::config:
         report_settings();
         break;

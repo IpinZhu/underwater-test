@@ -19,12 +19,15 @@
 | pressure state | PROM加载、50Hz转换状态机、错误标定拒绝 |
 | magnetic | 初始化、DRDY读取、错误ID拒绝 |
 | storage limit | 最后可用页及满盘不回绕 |
-| Python 4项 | 向量单位、PROM压力解码、CRC拒绝、缺少元数据时保留原始值 |
+| settings | 范围、命令边界、CRC/尾标记恢复、I/O故障、16页回收及历史区保护 |
+| UTC/RTC | 公历闰年与2019/2100边界、十进制毫秒命令、RTC失效、亚秒相位、重启有效位清除及会话锚点 |
+| Python 7项 | 向量单位、PROM压力解码、CRC拒绝、缺少元数据保留原始值、UTC锚点/未校时/异常时间边界 |
 
 ## 上板测试构建
 
 ~~~powershell
-.	oolsuild.ps1 -Mode hardware
+xmake f -c -p cross -a arm --host_tests=n --hardware_test=y --autostart=n -m release -y
+xmake
 ~~~
 
 烧录后start被禁用。依次执行：
@@ -40,7 +43,16 @@
 9. 测试低电压停止；硬件电池保护必须独立有效。
 10. 测磁铁移走后地磁计读数恢复情况，完成最终装配后的磁场标定。
 
-注意：flash_test YES是明确的破坏性保留扇区测试；erase YES会删除整颗Flash历史数据。固件绝不在启动时自动调用这两项。
+注意：flash_test YES是明确的破坏性保留扇区测试；若已保存设备配置，固件会拒绝该命令。erase YES会删除整颗Flash历史数据及配置。固件绝不在启动时自动调用这两项。
+
+### RTC / UTC 实板检查（待执行）
+
+1. 在正常构建、上电本次尚未校时的情况下运行`time`，确认`valid=0`；随后从上位机显式执行“校准 UTC”，再查询`valid=1`，与可信UTC源比较并记录串口传输延迟。
+2. 连续运行10分钟并记录室温和水温变化，比较开始/结束的RTC UTC与上位机基准偏差；LSI内部RC的走时误差需实测，不将软件毫秒格式视为精度保证。
+3. 分别记录未校时和已校时会话，下载原始日志并对照CSV：相对`time_us`不变，前者UTC列为空，后者锚点存在；旧UWCFG001日志仍可打开。
+4. 在断电及重启后检查`time`应回到`valid=0`，核实VBAT线路是否提供独立备份供电，不凭RTC寄存器遗留值推断时间可靠；再次校时后才将后续会话标UTC有效。
+5. 检查起始秒边界、午夜、月末、闰日及已知压力首样本下溢时的UTC输出，不得静默产生错误绝对时间。
+
 ## Makefile构建回归
 
 xmake lua tests/build/test_makefile.lua 验证真实源码清单、CRLF/LF、GCC变量、嵌套条件、追加赋值、引号路径及循环变量拒绝。CubeMX生成文件不由测试修改。

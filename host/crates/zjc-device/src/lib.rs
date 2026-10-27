@@ -1,9 +1,14 @@
 use host_transport::Link;
 use serde::{Deserialize, Serialize};
-use std::{collections::VecDeque, time::Duration};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 use tokio::time::timeout;
 
 pub const LOG_LIMIT: u32 = 32 * 1024 * 1024 - 4096;
+const UTC_MIN_MS: u64 = 1_577_836_800_000;
+const UTC_MAX_MS_EXCLUSIVE: u64 = 4_102_444_800_000;
 const CHUNK: u32 = 8192;
 type Result<T> = std::result::Result<T, String>;
 
@@ -68,11 +73,26 @@ impl Default for DeviceStatus {
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimeStatus {
+    pub valid: bool,
+    pub utc_ms: Option<u64>,
+}
+impl Default for TimeStatus {
+    fn default() -> Self {
+        Self {
+            valid: false,
+            utc_ms: None,
+        }
+    }
+}
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Connection {
     pub parameters: Parameters,
     pub status: DeviceStatus,
+    pub time_status: TimeStatus,
     pub simulated: bool,
 }
 #[derive(Serialize)]
@@ -121,6 +141,29 @@ pub fn parse_parameters(line: &str) -> Result<Parameters> {
         config,
         persisted: boolean(line, "persisted")?,
     })
+}
+pub fn parse_time_status(line: &str) -> Result<TimeStatus> {
+    let parts: Vec<_> = line.split_whitespace().collect();
+    if parts.len() != 4 || parts[0] != "UWTIME" || parts[1] != "1" {
+        return Err("不支持的设备时间协议".into());
+    }
+    let valid = boolean(line, "valid")?;
+    let utc_ms: u64 = field(line, "utc_ms")?
+        .parse()
+        .map_err(|_| "设备 UTC 毫秒格式无效")?;
+    if valid {
+        if !(UTC_MIN_MS..UTC_MAX_MS_EXCLUSIVE).contains(&utc_ms) {
+            return Err("设备 UTC 时间超出支持范围".into());
+        }
+        Ok(TimeStatus {
+            valid: true,
+            utc_ms: Some(utc_ms),
+        })
+    } else if utc_ms == 0 {
+        Ok(TimeStatus::default())
+    } else {
+        Err("设备时间未校准却返回非零 UTC".into())
+    }
 }
 pub fn parse_status(line: &str) -> Result<DeviceStatus> {
     let state = field(line, "state")?;
@@ -245,6 +288,7 @@ impl Wire {
 pub struct Simulator {
     parameters: Parameters,
     status: DeviceStatus,
+    time_anchor: Option<(u64, Instant)>,
 }
 pub enum Device {
     Serial(Wire),
@@ -264,6 +308,7 @@ impl Device {
                     session: 2,
                     ..Default::default()
                 },
+                time_anchor: None,
             })
         } else {
             if port.trim().is_empty() || port.len() > 256 {
@@ -284,6 +329,7 @@ impl Device {
             Ok(Connection {
                 parameters: device.parameters().await?,
                 status: device.status().await?,
+                time_status: device.time_status().await?,
                 simulated,
             })
         }
@@ -303,6 +349,71 @@ impl Device {
         if let Self::Serial(wire) = self {
             let _ = wire.link.close().await;
         }
+    }
+    pub async fn time_status(&mut self) -> Result<TimeStatus> {
+        match self {
+            Self::Simulated(sim) => {
+                Ok(sim
+                    .time_anchor
+                    .map_or(TimeStatus::default(), |(utc_ms, at)| TimeStatus {
+                        valid: true,
+                        utc_ms: Some(utc_ms + at.elapsed().as_millis() as u64),
+                    }))
+            }
+            Self::Serial(wire) => {
+                let line = wire.exchange("time", "UWTIME ", 4).await?;
+                parse_time_status(&line).inspect_err(|_| wire.faulted = true)
+            }
+        }
+    }
+    pub async fn sync_time(&mut self) -> Result<TimeStatus> {
+        self.require_idle().await?;
+        let utc_ms = u64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| "主机 UTC 时间无效")?
+                .as_millis(),
+        )
+        .map_err(|_| "主机 UTC 时间超出支持范围")?;
+        if !(UTC_MIN_MS..UTC_MAX_MS_EXCLUSIVE).contains(&utc_ms) {
+            return Err("主机 UTC 时间须位于 2020–2099 年，请先校准电脑时钟".into());
+        }
+        match self {
+            Self::Simulated(sim) => sim.time_anchor = Some((utc_ms, Instant::now())),
+            Self::Serial(wire) => {
+                let line = wire
+                    .exchange(&format!("time set {utc_ms}"), "UWTIME ", 4)
+                    .await?;
+                let acknowledged = parse_time_status(&line).inspect_err(|_| wire.faulted = true)?;
+                if !acknowledged.valid
+                    || acknowledged
+                        .utc_ms
+                        .is_none_or(|actual| actual.abs_diff(utc_ms) > 3000)
+                {
+                    wire.faulted = true;
+                    return Err("设备 UTC 校准应答与主机时间不一致".into());
+                }
+            }
+        }
+        let readback = self.time_status().await?;
+        let now_ms = u64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| "主机 UTC 时间无效")?
+                .as_millis(),
+        )
+        .map_err(|_| "主机 UTC 时间超出支持范围")?;
+        if !readback.valid
+            || readback
+                .utc_ms
+                .is_none_or(|actual| actual.abs_diff(now_ms) > 3000)
+        {
+            if let Self::Serial(wire) = self {
+                wire.faulted = true;
+            }
+            return Err("设备 UTC 校准回读与主机时间不一致".into());
+        }
+        Ok(readback)
     }
     pub async fn parameters(&mut self) -> Result<Parameters> {
         match self {
@@ -501,6 +612,144 @@ mod tests {
         );
         assert!(parse_status(&status_line().replace("end=256", "end=33550592")).is_err());
         assert!(parse_status(&status_line().replace("end=256", "end=3")).is_err());
+    }
+    #[test]
+    fn validates_time_status_fields() {
+        assert_eq!(
+            parse_time_status("UWTIME 1 valid=0 utc_ms=0").unwrap(),
+            TimeStatus::default()
+        );
+        assert_eq!(
+            parse_time_status("UWTIME 1 valid=1 utc_ms=1577836800000")
+                .unwrap()
+                .utc_ms,
+            Some(UTC_MIN_MS)
+        );
+        for line in [
+            "UWTIME 2 valid=1 utc_ms=1577836800000",
+            "UWTIME 1 valid=1 utc_ms=0",
+            "UWTIME 1 valid=0 utc_ms=1577836800000",
+            "UWTIME 1 valid=2 utc_ms=1577836800000",
+            "UWTIME 1 valid=1 utc_ms=4102444800000",
+            "UWTIME 1 valid=1 utc_ms=1577836800000 extra=1",
+            "UWTIME 1 valid=1 valid=1 utc_ms=1577836800000",
+            "UWTIME 1 valid=1 utc_ms=invalid",
+        ] {
+            assert!(parse_time_status(line).is_err(), "{line}");
+        }
+    }
+    #[tokio::test]
+    async fn simulator_time_is_explicit_and_idle_only() {
+        let (mut device, info) = Device::connect("", true).await.unwrap();
+        assert_eq!(info.time_status, TimeStatus::default());
+        let calibrated = device.sync_time().await.unwrap();
+        assert!(calibrated.valid && calibrated.utc_ms.is_some());
+        device.control("start").await.unwrap();
+        assert!(device.sync_time().await.is_err());
+        device.control("stop").await.unwrap();
+        device.close().await;
+        let (_, reconnect) = Device::connect("", true).await.unwrap();
+        assert_eq!(reconnect.time_status, TimeStatus::default());
+    }
+    #[tokio::test]
+    async fn serial_time_set_is_checked_with_independent_readback() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut reader = BufReader::new(reader);
+            let mut line = String::new();
+            for expected in ["status", "time set ", "time"] {
+                line.clear();
+                reader.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with(expected), "{line}");
+                let response = if expected == "status" {
+                    status_line().to_string()
+                } else {
+                    format!(
+                        "UWTIME 1 valid=1 utc_ms={}\r\n",
+                        line.strip_prefix("time set ")
+                            .and_then(|s| s.trim().parse::<u64>().ok())
+                            .unwrap_or(UTC_MIN_MS)
+                    )
+                };
+                if expected == "time" {
+                    writer
+                        .write_all(b"UWTIME 1 valid=1 utc_ms=1577836800000\r\n")
+                        .await
+                        .unwrap();
+                } else {
+                    writer.write_all(response.as_bytes()).await.unwrap();
+                }
+            }
+        });
+        let mut device = Device::Serial(Wire::new(Link::tcp(&address.to_string()).await.unwrap()));
+        assert!(device.sync_time().await.is_err());
+        assert!(device.faulted());
+        device.close().await;
+        server.await.unwrap();
+    }
+    #[tokio::test]
+    async fn serial_time_set_rejects_stale_acknowledgement() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut reader = BufReader::new(reader);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            writer.write_all(status_line().as_bytes()).await.unwrap();
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("time set "));
+            writer
+                .write_all(b"UWTIME 1 valid=1 utc_ms=1577836800000\r\n")
+                .await
+                .unwrap();
+        });
+        let mut device = Device::Serial(Wire::new(Link::tcp(&address.to_string()).await.unwrap()));
+        assert!(device.sync_time().await.is_err());
+        assert!(device.faulted());
+        device.close().await;
+        server.await.unwrap();
+    }
+    #[tokio::test]
+    async fn serial_time_sync_accepts_fresh_readback() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut reader = BufReader::new(reader);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "status\n");
+            writer.write_all(status_line().as_bytes()).await.unwrap();
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            let utc_ms: u64 = line
+                .strip_prefix("time set ")
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let response = format!("UWTIME 1 valid=1 utc_ms={utc_ms}\r\n");
+            writer.write_all(response.as_bytes()).await.unwrap();
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "time\n");
+            writer.write_all(response.as_bytes()).await.unwrap();
+        });
+        let mut device = Device::Serial(Wire::new(Link::tcp(&address.to_string()).await.unwrap()));
+        assert!(device.sync_time().await.unwrap().valid);
+        assert!(!device.faulted());
+        device.close().await;
+        server.await.unwrap();
     }
     #[tokio::test]
     async fn fragmented_text_and_binary_with_newlines() {

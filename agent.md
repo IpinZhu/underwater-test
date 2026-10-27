@@ -20,6 +20,7 @@
 - 日常入口保持xmake编译、xmake run烧录；烧录配置统一为firmware/openocd.cfg。不要重复新增PowerShell构建入口、备用链接脚本或工具链回退流程。
 - 当前平台层仍修正生成代码中的IMU中断GPIO、SPI位宽/分频、ADC采样时间等。不能因Makefile可用就盲目删除这些修正。
 - 新组件附必要的正常、边界和错误路径测试。修改数据格式时同步版本、元数据、解码器和协议说明。
+- 修改设备文本协议、`UWCFG`元数据字段或CSV列时，必须同步固件、`firmware/tools/decode_log.py`、上位机`zjc-device`/`zjc-log`、前端类型和测试；不能只改一端后宣称兼容。
 
 ## 验证命令
 
@@ -47,6 +48,8 @@ python -m unittest discover -s tests/python -v
 
 xmake记住配置。主机测试结束后切回cross/arm和正常固件选项，避免下一次xmake run执行错误目标。CubeMX重新生成后重新配置并执行xmake -r。按改动影响范围执行检查；纯文档修改检查链接、格式和Git差异即可。
 
+上位机命令、协议约束和UI回环验收见[host/AGENTS.md](host/AGENTS.md)。修改协议、元数据或上位机行为时，除固件主机测试外还要运行`cargo test --workspace`、`cargo fmt --all -- --check`、`npm run build`及浏览器/桌面smoke流程。
+
 对mcu接入层的改动，核对当前生成文件的SHA256没有被修改，并检查链接映射的主RAM边界及至少4KiB栈。编译通过和假设备测试不能代替上板通信、时序与连续记录验收。
 
 ## 当前数据与时间假设
@@ -54,9 +57,12 @@ xmake记住配置。主机测试结束后切回cross/arm和正常固件选项，
 - IMU原生记录：加速度1600Hz、±24g；陀螺仪1000Hz、±2000deg/s。
 - 地磁100Hz；MS5837使用30BA公式，压力目标50Hz、OSR4096。
 - 坐标按传感器原生轴保存。板上1脚方向不能直接当作感测轴方向，未经验证不写死轴交换或符号。
-- 每条记录time_us是相对本轮start的uint32微秒值，源于1MHz TIM2；不是RTC日期，也不是模型释放时刻。
+- 每条记录time_us仍是相对本轮start的uint32微秒值，源于1MHz TIM2；不是RTC日期，也不是模型释放时刻。UWCFG002可选UTC锚点仅是上位机本次启动校时后的粗略推算，原生UWCFG001和未同步会话无绝对时间。
+- `time`/`time set <Unix毫秒>`只用于手动UTC校时，`time set`仅在空闲时允许；有效范围2020年至2099年底，校时失败或RTC不可用不能阻止相对时间记录。不要自动联网/自动改设备时间。
+- UTC锚点写入UWCFG002偏移52～59，偏移60为有效标志；记录仍用相对time_us，CSV末尾附加`utc_ms`/`utc_iso`，异常下溢时间保留原值但不生成UTC。
 - IMU按DRDY和ODR回推FIFO时间；地磁为读取时间；压力为转换中点估计。estimated_time标记不应被忽略。
 - 暂未完成sensor-time同步、滤波延迟补偿或精密时钟校准，不能把1µs分辨率写成1µs精度。
+- RTC时钟只能使用内部LSI RC（不是外部晶振），仅在本次启动经上位机校时后将粗略UTC写入UWCFG002元数据；重启不继承有效位，尚未核实VBAT独立供电。高精度仍以TIM2相对时间和进一步标定为准；不得把毫秒字段或软件显示写成毫秒精度。
 - 已知未修复问题：MS5837首个结果可能跨越start边界，导致相对时间uint32下溢。修复时补充状态机/应用边界测试，不能只在CSV中静默删掉异常值来掩盖问题。
 - 压力D2温度值更新频率低于D1，没有单独的温度采样时间戳。
 
