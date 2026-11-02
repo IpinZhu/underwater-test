@@ -8,23 +8,23 @@ STM32L432KCU6 / C++20 / xmake。应用入口为app/src/main.cpp，传感器组�
 
 在firmware目录运行：
 
-~~~powershell
+```powershell
 xmake
 xmake run
-~~~
+```
 
 第一次配置或从主机测试切回固件：
 
-~~~powershell
+```powershell
 xmake f -c -p cross -a arm --host_tests=n --hardware_test=n --autostart=n -m release -y
 xmake
-~~~
+```
 
 xmake run通过ST-Link烧录、校验、复位运行。仅预览命令、不连接硬件：
 
-~~~powershell
+```powershell
 xmake run underwater preview
-~~~
+```
 
 产物统一位于build/cross/arm/release/：underwater.elf、underwater.hex、underwater.bin、underwater.map。debug配置使用对应debug目录。生成文件和缓存不提交Git。
 
@@ -32,21 +32,19 @@ xmake run underwater preview
 
 xmake通过makefile_luaparser/parser.lua读取mcu/Makefile的声明部分，不执行Makefile中的命令。
 
-| 内容 | 来源 |
-|---|---|
-| C、汇编源码 | C_SOURCES、ASM_SOURCES、ASMM_SOURCES |
-| 头文件目录与宏 | C_INCLUDES、AS_INCLUDES、C_DEFS |
-| CPU、FPU、浮点ABI、公共编译选项 | MCU、CFLAGS |
-| GCC、objcopy、size | CC、CP、SZ |
-| 链接脚本、库及库目录 | LDSCRIPT、LIBS、LIBDIR |
+| 内容                            | 来源                                 |
+| ------------------------------- | ------------------------------------ |
+| C、汇编源码                     | C_SOURCES、ASM_SOURCES、ASMM_SOURCES |
+| 头文件目录与宏                  | C_INCLUDES、AS_INCLUDES、C_DEFS      |
+| CPU、FPU、浮点ABI、公共编译选项 | MCU、CFLAGS                          |
+| GCC、objcopy、size              | CC、CP、SZ                           |
+| 链接脚本、库及库目录            | LDSCRIPT、LIBS、LIBDIR               |
 
 依赖文件、优化级别和调试符号由xmake管理。链接采用CubeMX生成的mcu/stm32l432kcux_flash.ld，通过链接参数将最小栈提高到4KiB，不改生成脚本。默认使用48KiB主SRAM，另有16KiB SRAM2由生成脚本声明。
 
-CubeMX重新生成后执行xmake f -c，再执行xmake -r，重新验证源码列表、外设配置和链接映射。mcu/不直接修改。无需另设MCU根目录、硬编码HAL源码清单或复制链接脚本。
-
 ## 目录与接口
 
-~~~text
+```text
 app/                       主入口、配置、应用调度
 components/core/           状态、数据类型、CRC32、定长队列、坐标映射
 components/ports/          Clock/SpiDevice/I2cDevice/NorStorage接口
@@ -64,7 +62,7 @@ mcu/                       CubeMX生成代码、Makefile、启动文件、链接
  tests/python/             CSV解码测试
  tools/                    串口导出、离线解码
  docs/                     日志协议、测试步骤、验证记录
-~~~
+```
 
 驱动只依赖ports/core，不引用HAL；应用负责对象装配和调度。无RTOS，不使用动态内存、异常或RTTI。ISR仅更新时间戳和计数，总线操作在主循环执行。
 
@@ -87,7 +85,7 @@ mcu/                       CubeMX生成代码、Makefile、启动文件、链接
 
 上板测试模式由xmake选项控制。autostart编译选项仅提供未保存配置时的默认值；Flash中的有效配置优先，可通过上位机或串口修改并保存。
 
-~~~powershell
+```powershell
 # 自动记录：上电开始追加记录，不擦除历史数据
 xmake f --autostart=y --hardware_test=n
 xmake
@@ -101,13 +99,13 @@ xmake run
 # 恢复正常手动记录
 xmake f --autostart=n --hardware_test=n
 xmake
-~~~
+```
 
 ## 主机测试
 
 Windows主机测试使用MinGW g++，Python测试使用标准库。Linux可选本机平台与GCC。
 
-~~~powershell
+```powershell
 # Makefile解析器：真实清单、CRLF/LF、条件分支、变量和带空格路径
 xmake lua tests/build/test_makefile.lua
 
@@ -118,23 +116,23 @@ xmake run tests
 
 # Python解码器
 python -m unittest discover -s tests/python -v
-~~~
+```
 
 主机配置下xmake run运行测试，不烧录；结束后按文首命令切回cross固件配置。
 
 ## 引脚与采样
 
-| 信号 | 引脚/配置 |
-|---|---|
-| IMU加速度/陀螺仪片选 | PA4 / PB0 |
-| Flash片选 | PB1 |
-| SPI SCK/MISO/MOSI | PA5/PA6/PA7 |
-| IMU INT1/INT3 | PA0/PA1 |
-| I²C SCL/SDA | PB6/PB7 |
-| LIS2MDL DRDY | PA8，当前通过状态寄存器轮询 |
-| USART1 TX/RX | PA9/PA10，115200 8N1 |
-| 系统电压ADC | PA3，100kΩ/100kΩ分压 |
-| SWD | PA13/PA14、NRST |
+| 信号                 | 引脚/配置                   |
+| -------------------- | --------------------------- |
+| IMU加速度/陀螺仪片选 | PA4 / PB0                   |
+| Flash片选            | PB1                         |
+| SPI SCK/MISO/MOSI    | PA5/PA6/PA7                 |
+| IMU INT1/INT3        | PA0/PA1                     |
+| I²C SCL/SDA         | PB6/PB7                     |
+| LIS2MDL DRDY         | PA8，当前通过状态寄存器轮询 |
+| USART1 TX/RX         | PA9/PA10，115200 8N1        |
+| 系统电压ADC          | PA3，100kΩ/100kΩ分压      |
+| SWD                  | PA13/PA14、NRST             |
 
 加速度1600Hz、±24g；陀螺仪1000Hz、±2000deg/s；地磁100Hz；压力目标50Hz、OSR4096，温度约10Hz。LIS2MDL七位地址0x1E，MS5837为0x76，HAL地址左移由适配层处理。
 
@@ -159,22 +157,22 @@ ADC按名义VDDA=3.3V换算，测的是开关后的系统电压；外部供电�
 
 CSV示例（示意数据，非实测；实际CSV还包含单位、压力字段及`utc_ms`/`utc_iso`列）：
 
-~~~csv
+```csv
 session,type,time_us,flags
 1,acceleration,12500,5
 1,acceleration,13125,5
 1,gyro,14000,5
-~~~
+```
 
 ### 各数据源如何打点
 
-| 数据 | 当前代码行为 | 估计时间标志 |
-|---|---|---|
-| 加速度 | ISR记录最近DRDY的TIM2值，按625µs周期及FIFO剩余帧数回推各帧 | 是 |
-| 陀螺仪 | ISR记录最近DRDY的TIM2值，按1000µs周期及FIFO剩余帧数回推各帧 | 是 |
-| 地磁 | 从I²C读出新数据后取得TIM2计数 | 是 |
-| 压力 | 结果处理这一轮的计时值减4550µs，估计OSR4096转换中点 | 是 |
-| 电压、诊断 | 本轮采集主循环入口的计时值 | 否 |
+| 数据       | 当前代码行为                                                 | 估计时间标志 |
+| ---------- | ------------------------------------------------------------ | ------------ |
+| 加速度     | ISR记录最近DRDY的TIM2值，按625µs周期及FIFO剩余帧数回推各帧  | 是           |
+| 陀螺仪     | ISR记录最近DRDY的TIM2值，按1000µs周期及FIFO剩余帧数回推各帧 | 是           |
+| 地磁       | 从I²C读出新数据后取得TIM2计数                               | 是           |
+| 压力       | 结果处理这一轮的计时值减4550µs，估计OSR4096转换中点         | 是           |
+| 电压、诊断 | 本轮采集主循环入口的计时值                                   | 否           |
 
 IMU还没有使用内部sensor-time同步，也未补偿滤波/传输延迟。读取FIFO期间的新DRDY、主循环调度和转换完成后的等待都可能影响估计。压力记录只为D1压力值提供一个时间戳，随附的D2是较低频率更新的温度原始值，没有单独保存温度采样时刻。
 
@@ -202,11 +200,11 @@ MS5837在空闲时也运行转换，start目前不重置该转换状态。若首
 
 最后4KiB为配置保存及受保护的显式Flash测试预留区，采集不进入该区。erase YES会擦除整颗Flash及配置。启动只恢复和追加，不自动擦除或覆盖。写满停止；默认每轮10分钟，可运行时配置为1–600秒。
 
-~~~powershell
+```powershell
 python -m pip install pyserial
 python tools/dump_serial.py COM5 experiment.bin
 python tools/decode_log.py experiment.bin experiment.csv --density 997
-~~~
+```
 
 pyserial仅用于串口工具。CSV工具校验CRC，输出原始值及换算单位，保留bin文件；末尾`utc_ms`/`utc_iso`仅对已校时且时间有效的会话生成。115200波特率导出约20MB约需30分钟。
 

@@ -1,3 +1,13 @@
+/**
+ * @file bmi088.cpp
+ * @brief 
+ * @author IpinZhu (github.com/IpinZhu)
+ * @version 0.1
+ * @date 2026-10-27
+ * @copyright Copyright (c) IpinZhu
+ * Licensed under the MIT License.
+ * See LICENSE file in the project root for full license information.
+ */
 #include "uw/bmi088.hpp"
 namespace uw {
 Status Bmi088::read(SpiDevice &bus, bool accel, std::uint8_t reg, std::uint8_t *out, std::size_t n) {

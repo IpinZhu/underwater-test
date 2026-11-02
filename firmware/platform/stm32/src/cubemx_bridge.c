@@ -1,7 +1,16 @@
-/*
- * Reuse CubeMX static initializers WITHOUT modifying generated files.
- * The generated entry point is not linked as the actual main.
+
+/**
+ * @file cubemx_bridge.c
+ * @brief  Reuse CubeMX static initializers WITHOUT modifying generated files.
+ *         The generated entry point is not linked as the actual main.
+ * @author IpinZhu (github.com/IpinZhu)
+ * @version 0.1
+ * @date 2026-10-27
+ * @copyright Copyright (c) IpinZhu
+ * Licensed under the MIT License.
+ * See LICENSE file in the project root for full license information.
  */
+
 #define main uw_unused_cubemx_main
 #include UW_CUBEMX_MAIN
 #undef main
@@ -10,7 +19,8 @@ int uw_generated_rtc_initialize(void) {
     if (!(RCC->CSR & RCC_CSR_LSIRDY)) {
         RCC->CSR |= RCC_CSR_LSION;
         const uint32_t start = HAL_GetTick();
-        while (!(RCC->CSR & RCC_CSR_LSIRDY) && HAL_GetTick() - start < 10u) {}
+        while (!(RCC->CSR & RCC_CSR_LSIRDY) && HAL_GetTick() - start < 10u) {
+        }
         if (!(RCC->CSR & RCC_CSR_LSIRDY))
             return 0;
     }
@@ -36,7 +46,8 @@ int uw_generated_rtc_initialize(void) {
         __HAL_RTC_WRITEPROTECTION_DISABLE(&hrtc);
         RTC->ISR |= RTC_ISR_INIT;
         const uint32_t started = HAL_GetTick();
-        while (!(RTC->ISR & RTC_ISR_INITF) && HAL_GetTick() - started < 100u) {}
+        while (!(RTC->ISR & RTC_ISR_INITF) && HAL_GetTick() - started < 100u) {
+        }
         if (!(RTC->ISR & RTC_ISR_INITF)) {
             __HAL_RTC_WRITEPROTECTION_ENABLE(&hrtc);
             return 0;
