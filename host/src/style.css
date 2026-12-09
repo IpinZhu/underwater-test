@@ -13,3 +13,5 @@
 @media(max-width:550px){.topnav>.tabs>button{padding:0 6px}.nav-tools{gap:6px;padding-right:8px}.nav-tools>button{padding:4px}.environment-full{display:none}.environment-compact{display:inline}}
 
 @media(max-width:550px){.topnav{height:auto;flex-wrap:wrap}.topnav>.tabs{flex:1 1 100%;width:100%;min-height:54px}.topnav>.nav-tools{width:100%;justify-content:flex-end;min-height:42px;padding:5px 12px;border-top:1px solid var(--border)}}
+
+.log-entry.success p{color:var(--soft-text)}.empty-logs{padding:24px;color:var(--muted);text-align:center;font-size:14px}.log-storage{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:4px 8px;padding:7px 14px;color:var(--muted);background:var(--input);border-bottom:1px solid var(--border);font-size:13px}.log-storage .text-button{padding:4px;color:var(--soft-text);font-size:13px}.log-storage p{width:100%;color:var(--error);overflow-wrap:anywhere}

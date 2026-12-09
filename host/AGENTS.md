@@ -16,7 +16,9 @@
 | `crates/zjc-log` | UWPG v1 页校验、解码、CSV、视图降采样、模拟日志 |
 | `crates/zjc-device` | 文本命令协议、超时与故障处置、分块下载、配置回读、模拟设备 |
 | `src-tauri/src/lib.rs` | 薄 Tauri 桥：会话锁、取消、原始日志缓存、CSV/原始文件保存 |
-| `src/api.ts` | 类型化调用与浏览器模拟环境 |
+| `src-tauri/src/run_log.rs` | 桌面运行日志文件（可执行文件同级 `logs/`，失败回退 `app_log_dir()`）及 `log_file_path`/`append_log`/`open_log_folder` 命令 |
+| `src/api.ts` | 类型化调用与浏览器模拟环境（含桌面运行日志命令 `logApi`） |
+| `src/useRunLog.ts` | 最近 200 条操作日志列表与桌面运行日志写入/目录打开 |
 | `src/App.vue`、`src/SignalChart.vue` | 工作台、参数页、曲线/表格/PNG |
 | `src/AnalysisPanel.vue`、`src/analysis/` | 离线分析 UI、工作线程、完整输入、地磁校准、滤波、姿态解算与导出；算法见 [docs/analysis.md](docs/analysis.md) |
 | `tests/smoke.mjs` | 通过 Chrome DevTools Protocol 驱动浏览器/桌面模拟流程；产物在忽略的 `tests/artifacts/` |

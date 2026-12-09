@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onUnmounted, reactive, ref, watch } from 'vue';
 import { Activity, Download, FileDown, FlaskConical, Play, RotateCcw, Square, Upload } from 'lucide-vue-next';
-import { api, downloadText, type Series } from './api';
+import { api, downloadText, type LogLevel, type Series } from './api';
 import SignalChart from './SignalChart.vue';
 import HelpTip from './HelpTip.vue';
 import { DEFAULT_OPTIONS } from './analysis/types';
@@ -10,7 +10,7 @@ import { validateCalibration } from './analysis/calibration';
 import { analysisCsv } from './analysis/engine';
 import './analysis.css';
 const props=defineProps<{loaded:boolean;sessions:number[];selectedSession:number|null;source:string;dark:boolean;simulated:boolean}>();
-const emit=defineEmits<{openData:[]}>();
+const emit=defineEmits<{openData:[];log:[message:string,level:LogLevel]}>();
 const mode=ref<'log'|'demo'>('log'),selected=ref(props.selectedSession??props.sessions.at(-1)??1),calibrationSession=ref(selected.value);
 const options=reactive<AnalysisOptions>(JSON.parse(JSON.stringify(DEFAULT_OPTIONS)));
 const imuMap=reactive([1,2,3]),magMap=reactive([-1,2,3]);
@@ -25,8 +25,8 @@ function snapshot():AnalysisOptions{return JSON.parse(JSON.stringify({...options
 const signature=computed(()=>JSON.stringify({mode:mode.value,session:selected.value,options:snapshot(),calibration:calibration.value}));
 const stale=computed(()=>!!result.value&&resultSignature.value!==signature.value);
 watch(()=>props.sessions,()=>{if(!props.sessions.includes(selected.value)){selected.value=props.selectedSession??props.sessions.at(-1)??1;calibrationSession.value=selected.value;}});
-function inform(text:string,failed=false){message.value=text;error.value=failed;}
-function cancel(){requestId++;worker?.terminate();worker=undefined;busy.value='';inform('分析已取消；原始日志和之前的结果未改变。');}
+function inform(text:string,failed=false,record=false,level?:LogLevel){message.value=text;error.value=failed;if(record||failed)emit('log',text,level??(failed?'error':'success'));}
+function cancel(){requestId++;worker?.terminate();worker=undefined;busy.value='';inform('分析已取消；原始日志和之前的结果未改变。',false,true,'warning');}
 onUnmounted(()=>{requestId++;worker?.terminate();});
 function demo(){
   if(busy.value)cancel();mode.value='demo';selected.value=1;calibrationSession.value=1;calibration.value=null;options.from=20.1;options.to=29.9;calFrom.value=0;calTo.value=19.9;
@@ -53,9 +53,9 @@ async function execute(action:'analyze'|'fit'|'bias'){
       if(data.type==='progress'){progress.value=data.ratio;return;}
       worker?.terminate();worker=undefined;busy.value='';
       if(data.type==='error'){inform(data.message,true);return;}
-      if(data.type==='fit'){calibration.value=data.calibration;inform('地磁椭球拟合完成。请检查残差与覆盖度；参数仅用于本地离线分析，不会写入设备。');}
-      else if(data.type==='bias'){options.gyroBias=data.bias;inform('陀螺零偏已填入统一坐标系；运行分析时扣除，不写入设备。');}
-      else {result.value=data.result;resultSignature.value=startedSignature;progress.value=1;inform(`分析完成，${data.result.counts.output.toLocaleString()} 个输出点、${data.result.counts.segments} 个独立段。请检查质量提示。`);}
+      if(data.type==='fit'){calibration.value=data.calibration;inform('地磁椭球拟合完成。请检查残差与覆盖度；参数仅用于本地离线分析，不会写入设备。',false,true);}
+      else if(data.type==='bias'){options.gyroBias=data.bias;inform('陀螺零偏已填入统一坐标系；运行分析时扣除，不写入设备。',false,true);}
+      else {result.value=data.result;resultSignature.value=startedSignature;progress.value=1;inform(`分析完成，${data.result.counts.output.toLocaleString()} 个输出点、${data.result.counts.segments} 个独立段。请检查质量提示。`,false,true);}
     };
     worker.onerror=event=>{if(id!==requestId)return;worker?.terminate();worker=undefined;busy.value='';inform('分析线程失败：'+event.message,true);};
     worker.postMessage({id,action,buffer,demo:mode.value==='demo',simulated:props.simulated,options:config,calibration:calibration.value?JSON.parse(JSON.stringify(calibration.value)):null,from:action==='bias'?biasFrom.value:calFrom.value,to:action==='bias'?biasTo.value:calTo.value},buffer?[buffer]:[]);
@@ -63,15 +63,16 @@ async function execute(action:'analyze'|'fit'|'bias'){
 }
 async function importCalibration(event:Event){
   const input=event.target as HTMLInputElement;
-  try{const file=input.files?.[0];if(!file)return;if(file.size>65536)throw new Error('校准 JSON 不得超过 64 KiB');calibration.value=validateCalibration(JSON.parse(await file.text()));inform('已导入地磁校准。请确认来自同一设备、安装状态和磁环境；重新运行分析后生效。');}
+  try{const file=input.files?.[0];if(!file)return;if(file.size>65536)throw new Error('校准 JSON 不得超过 64 KiB');calibration.value=validateCalibration(JSON.parse(await file.text()));inform('已导入地磁校准。请确认来自同一设备、安装状态和磁环境；重新运行分析后生效。',false,true);}
   catch(e){inform(String(e),true);}finally{input.value='';}
 }
-function exportCalibration(){if(calibration.value)downloadText('zjc-magnetometer-calibration.json',JSON.stringify(calibration.value,null,2),'application/json');}
-function exportCsv(){if(result.value&&!stale.value){downloadText('zjc-attitude-analysis.csv',analysisCsv(result.value),'text/csv;charset=utf-8');inform('已生成分析 CSV 下载请求，包含全部选定输出频率的姿态点，不受曲线显示降采样影响。');}}
+function exportCalibration(){if(calibration.value){downloadText('zjc-magnetometer-calibration.json',JSON.stringify(calibration.value,null,2),'application/json');emit('log','已导出地磁校准 JSON。','info');}}
+function exportCsv(){if(result.value&&!stale.value){downloadText('zjc-attitude-analysis.csv',analysisCsv(result.value),'text/csv;charset=utf-8');inform('已生成分析 CSV 下载请求，包含全部选定输出频率的姿态点，不受曲线显示降采样影响。',false,true,'info');}}
 const methodNames={ekf:'四元数扩展卡尔曼滤波（EKF）',complementary:'四元数互补融合',compass:'倾斜补偿电子罗盘'};
 function exportReport(){
   const r=result.value;if(!r||stale.value)return;
   downloadText('zjc-analysis-report.json',JSON.stringify({...r,rows:undefined,source:sourceName.value,algorithmVersion:'zjc-attitude-1.0',algorithm:methodNames[r.options.algorithm],coordinateSystem:'NWU, body-to-world quaternion, intrinsic ZYX, yaw north-to-west positive; clockwise magnetic heading=-yaw',processing:'有效页完整记录 → 异常/溢出排除 → 地磁椭球校正 → 轴映射 → 因果预处理 → 各自时间戳融合 → 选定频率输出 → 仅曲线降采样',notes:['Q/R 与门限为可调模型假设，不代表实测传感器噪声或精度。','delta_* 是各独立段内展开欧拉角相对首点的变化，不等于相对四元数旋转。','acc_used/mag_used 表示该输出时刻是否进行了新的观测更新，0 不等于整个区间未使用。','source_flags 保留原日志标志；原始二进制与旧 CSV 格式未改动。'],references:references.map(s=>({title:s.title,url:s.url}))},null,2),'application/json');
+  emit('log','已导出离线分析报告 JSON。','info');
 }
 const groups=[{key:'delta',title:'姿态角变化（相对段首）',unit:'°',columns:['delta_roll_deg','delta_pitch_deg','delta_yaw_deg'],labels:['横滚 Δφ','俯仰 Δθ','偏航 Δψ']},{key:'angles',title:'姿态欧拉角（NWU / ZYX）',unit:'°',columns:['roll_deg','pitch_deg','yaw_deg'],labels:['横滚 φ','俯仰 θ','偏航 ψ']},{key:'observation',title:'倾斜补偿观测姿态',unit:'°',columns:['compass_roll_deg','compass_pitch_deg','compass_yaw_deg'],labels:['观测横滚','观测俯仰','观测偏航']},{key:'magnetic',title:'校正后地磁',unit:'µT',columns:['mx_cal_uT','my_cal_uT','mz_cal_uT'],labels:['地磁 X','地磁 Y','地磁 Z']},{key:'acceleration',title:'预处理后加速度',unit:'g',columns:['ax_g','ay_g','az_g'],labels:['加速度 X','加速度 Y','加速度 Z']},{key:'gyro',title:'预处理后角速度',unit:'deg/s',columns:['gx_dps','gy_dps','gz_dps'],labels:['角速度 X','角速度 Y','角速度 Z']}];
 const currentGroup=computed(()=>groups.find(g=>g.key===chartGroup.value)!);

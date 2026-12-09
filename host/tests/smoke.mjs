@@ -57,7 +57,14 @@ try {
   await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 1080, deviceScaleFactor: 1, mobile: false });
   await send('Emulation.setFocusEmulationEnabled', { enabled: true });
   await send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: output, eventsEnabled: true });
-  await wait("document.querySelector('.connect-button')");
+  await wait("document.querySelector('.connect-button') && document.querySelector('.log-storage')");
+  if (native) {
+    await wait("document.querySelector('.log-storage button')?.title.endsWith('.log')");
+    assert.match(await evaluate("document.querySelector('.log-storage').textContent"), /自动保存已开启/);
+  } else {
+    assert.match(await evaluate("document.querySelector('.log-storage').textContent"), /仅保留当前列表/);
+    assert.equal(await evaluate("document.querySelector('.log-storage button')"), null);
+  }
   assert.equal(await evaluate("document.querySelector('.titlebar')"), null);
   assert.equal(await evaluate("document.querySelector('.topnav').getBoundingClientRect().top"), 0);
   assert(await evaluate("document.querySelector('.nav-tools .environment') && document.querySelector('.nav-tools [aria-label=\"使用说明\"]') && document.querySelector('.nav-tools [aria-label=\"切换明暗主题\"]')"));
@@ -78,6 +85,8 @@ try {
   await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape' });
   await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape' });
   await wait("getComputedStyle(document.querySelector('#record-duration-help')).display==='none'");
+  await evaluate("new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))");
+  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 0, y: 0 });
   const helpPoint = await evaluate("(()=>{const r=document.querySelector('[aria-label=\"水面压力基准说明\"]').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};})()");
   await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...helpPoint });
   await wait("getComputedStyle(document.querySelector('#surface-pressure-help')).display!=='none'");
@@ -222,6 +231,9 @@ try {
   await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
   await shot('narrow');
   assert(await evaluate("[...document.querySelectorAll('.nav-tools>button')].every(button=>{const r=button.getBoundingClientRect();return r.left>=0&&r.right<=innerWidth&&r.bottom<=document.querySelector('.topnav').getBoundingClientRect().bottom;})"), '窄屏导航工具不应被裁切');
+  await evaluate("document.querySelector('.log-storage').scrollIntoView({block:'center'})");
+  await shot('logs-narrow');
+  assert(await evaluate("document.querySelector('.log-storage').getBoundingClientRect().right <= innerWidth + 0.5"), '窄屏日志存储栏不应被裁切');
   assert.equal(await evaluate('document.documentElement.scrollWidth <= window.innerWidth'), true, '窄屏不应横向溢出');
   assert.equal(await evaluate("document.querySelector('.bottom-actions .primary').getBoundingClientRect().right <= innerWidth + 0.5"), true, '窄屏主操作按钮不应被裁切');
   await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 1080, deviceScaleFactor: 1, mobile: false });
@@ -241,6 +253,23 @@ try {
   }
   assert.equal(await evaluate("document.querySelector('.flash-free').textContent"), '—', '断开后不能继续显示旧容量读数');
   assert.equal(await evaluate("document.querySelector('.flash-storage meter')"), null);
+  if (native) {
+    const logPath = await evaluate("document.querySelector('.log-storage button').title");
+    assert(logPath.endsWith('.log'), '桌面日志路径应指向 .log 文件');
+    await new Promise(r => setTimeout(r, 150));
+    const logText = await fs.readFile(logPath, 'utf8');
+    assert.match(logText, /\[INFO\] \[desktop\] ZJC Recorder .* 启动/);
+    assert.match(logText, /\[ERROR\] \[workbench\]/);
+    assert.match(logText, /\[SUCCESS\] \[workbench\] .*已断开设备/);
+  }
+  await evaluate("document.querySelector('[aria-label=\"清空当前列表\"]').click()");
+  await wait("document.querySelector('.empty-logs')");
+  assert.equal(await evaluate("document.querySelector('[aria-label=\"导出当前列表\"]').disabled"), true);
+  assert.equal(await evaluate("document.querySelector('[aria-label=\"清空当前列表\"]').disabled"), true);
+  if (native) {
+    const logPath = await evaluate("document.querySelector('.log-storage button').title");
+    assert.match(await fs.readFile(logPath, 'utf8'), /已断开设备/, '清空界面列表不应删除磁盘日志文件');
+  }
   assert.equal(errors.length, 0, JSON.stringify(errors));
   console.log(JSON.stringify({ mode: native ? 'desktop' : 'browser', status: 'passed', screenshots: output, consoleErrors: errors.length }));
 } finally { socket.close(); }

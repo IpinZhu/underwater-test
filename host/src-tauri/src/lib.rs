@@ -1,3 +1,5 @@
+mod run_log;
+
 use serde::Serialize;
 use std::sync::{Arc, Mutex};
 use tauri::{
@@ -279,6 +281,7 @@ pub fn run() {
     tauri::Builder::default()
         .manage(AppState::default())
         .setup(|app| {
+            app.manage(run_log::RunLog::init(app));
             if let Some(window) = app.get_webview_window("main") {
                 window.set_icon(tauri::image::Image::from_bytes(include_bytes!(
                     "../icons/128x128.png"
@@ -303,8 +306,16 @@ pub fn run() {
             view_log,
             analysis_data,
             export_csv,
-            save_raw
+            save_raw,
+            run_log::log_file_path,
+            run_log::append_log,
+            run_log::open_log_folder
         ])
-        .run(tauri::generate_context!())
-        .expect("启动 ZJC Recorder 失败");
+        .build(tauri::generate_context!())
+        .expect("启动 ZJC Recorder 失败")
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                app.state::<run_log::RunLog>().finish();
+            }
+        });
 }

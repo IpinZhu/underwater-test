@@ -255,3 +255,11 @@ export const api = {
     return invoke('save_raw');
   },
 };
+
+// Desktop-only commands: the web preview must never claim to have written a file.
+export type LogLevel = 'info' | 'success' | 'warning' | 'error';
+export const logApi = {
+  path: () => invoke<string>('log_file_path'),
+  append: (level: LogLevel, message: string) => invoke<void>('append_log', { level, message }),
+  openFolder: () => invoke<void>('open_log_folder'),
+};

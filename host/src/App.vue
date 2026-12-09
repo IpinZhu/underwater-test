@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
-import { Activity, Cable, Check, ChevronRight, CircleHelp, Cpu, Download, FileDown, FolderOpen, HardDrive, Moon, Play, RefreshCw, Save, Settings2, SlidersHorizontal, Square, Sun, Terminal, Unplug, Waves, X, AlertTriangle, CheckCircle2 } from 'lucide-vue-next';
+import { Activity, Cable, Check, ChevronRight, CircleHelp, Cpu, Download, FileDown, FolderOpen, HardDrive, Moon, Play, RefreshCw, Save, Settings2, SlidersHorizontal, Square, Sun, Terminal, Trash2, Unplug, Waves, X, AlertTriangle, CheckCircle2 } from 'lucide-vue-next';
 import SignalChart from './SignalChart.vue';
 import HelpTip from './HelpTip.vue';
 import AnalysisPanel from './AnalysisPanel.vue';
 import { createStatusPoller } from './status-poller';
 import { api, desktop, downloadText, LOG_CAPACITY_BYTES, MAX_LOG_BYTES, validate, type DeviceStatus, type Endpoint, type LogView, type Parameters, type Progress, type Series, type TimeStatus } from './api';
+import { useRunLog } from './useRunLog';
 
 const tab = ref<'data' | 'parameters' | 'analysis'>('data');
 const dark = ref(false), connected = ref(false), simulated = ref(true), connectionSimulated = ref(true);
@@ -15,7 +16,7 @@ const deviceParams = ref<Parameters>();
 const datasetVersion = ref(0);
 const draft = reactive<Parameters>({ durationS: 600, autostart: false, surfacePa: 101325, persisted: false });
 const fileInput = ref<HTMLInputElement>();
-const logs = ref<{ time: string; message: string; level: string }[]>([]);
+const { logs, log, logPath, storageError, openLogFolder } = useRunLog();
 const notice = ref(''), noticeError = ref(false), showHelp = ref(false);
 const lastStatusAt = ref(0);
 let disposed = false;
@@ -64,10 +65,6 @@ const stateLabel = computed(() => !connected.value ? '未连接' : status.value?
 const fmtBytes = (value: number) => value >= 1048576 ? `${(value / 1048576).toFixed(2)} MiB` : `${(value / 1024).toFixed(1)} KiB`;
 const number = (value: number | null | undefined, digits = 3) => value === null || value === undefined ? '—' : Number.isInteger(value) ? value.toLocaleString('en-US', { useGrouping: false }) : value.toFixed(digits);
 const utcText = (value: number | null | undefined) => value === null || value === undefined || !Number.isFinite(value) ? '无 UTC' : new Date(value).toISOString().slice(0, 19) + 'Z（粗略）';
-function log(message: string, level = 'info') {
-  logs.value.push({ time: new Date().toLocaleTimeString('zh-CN', { hour12: false }), message, level });
-  if (logs.value.length > 200) logs.value.shift();
-}
 function notify(message: string, error = false) { notice.value = message; noticeError.value = error; log(message, error ? 'error' : 'success'); }
 async function task(label: string, action: () => Promise<void>) {
   if (busy.value) return;
@@ -273,7 +270,7 @@ onUnmounted(() => { disposed = true; statusPoller.stop(); void api.disconnect().
           </section>
           <section class="card acquisition-card"><div class="section-title"><Activity :size="19"/><strong>本版保持固定的采样设置</strong></div><dl><div><dt>BMI088 加速度</dt><dd>1600 Hz · ±24 g</dd></div><div><dt>BMI088 角速度</dt><dd>1000 Hz · ±2000 deg/s</dd></div><div><dt>LIS2MDL 地磁</dt><dd>100 Hz · 原生坐标</dd></div><div><dt>MS5837 压力</dt><dd>目标 50 Hz · OSR4096</dd></div></dl><p class="footnote">不开放量程与采样率修改，避免日志元数据和解码比例不一致。上位机不承担实时采集控制。</p></section>
         </template>
-        <AnalysisPanel :key="datasetVersion" v-show="tab==='analysis'" :loaded="!!view" :sessions="view?.sessions??[]" :selected-session="view?.selectedSession??null" :source="source" :simulated="datasetSimulated" :dark="dark" @open-data="tab='data'"/>
+        <AnalysisPanel :key="datasetVersion" v-show="tab==='analysis'" :loaded="!!view" :sessions="view?.sessions??[]" :selected-session="view?.selectedSession??null" :source="source" :simulated="datasetSimulated" :dark="dark" @open-data="tab='data'" @log="log"/>
       </main>
       <aside class="sidebar">
         <section class="card"><div class="card-heading"><div class="section-title"><Settings2 :size="18"/><strong>设备连接</strong></div><span class="subtle-tag">USART1</span></div><div class="connection-body"><div class="transport-grid"><button :class="{selected:!simulated}" :disabled="connected||!free||!desktop" @click="simulated=false"><Cable :size="18"/>USB 转串口</button><button :class="{selected:simulated}" :disabled="connected||!free" @click="simulated=true"><Cpu :size="18"/>模拟记录仪</button></div><template v-if="!simulated"><label class="field-heading" for="port">端口 · 可手动输入</label><div class="endpoint-row"><input id="port" v-model="port" list="serial-ports" placeholder="例如 COM5" :disabled="connected||!free"><datalist id="serial-ports"><option v-for="endpoint in endpoints" :key="endpoint.id" :value="endpoint.id">{{endpoint.name}}</option></datalist><button class="refresh" :disabled="connected||!free||!desktop" title="扫描串口" aria-label="扫描串口" @click="scan"><RefreshCw :size="17" :class="{spinning:busy==='扫描串口'}"/></button></div><div class="serial-info"><span>115200 baud</span><span>8 数据位 · 无校验 · 1 停止位</span></div></template><p class="connection-help">{{simulated?'无硬件演示。模拟日志、保存结果与设备状态不代表真实实验。':'使用 3.3 V 逻辑串口，TX/RX 交叉并共地。连接时确认 UWREC 协议，不自动开始记录。'}}</p><button class="connect-button" :disabled="!free||(!connected&&!simulated&&!port.trim())" @click="connect"><Unplug v-if="connected" :size="17"/><Cable v-else :size="17"/>{{busy==='连接与握手'?'正在握手…':connected?'断开设备':simulated?'连接模拟器':'连接设备'}}</button></div></section>
@@ -288,7 +285,7 @@ onUnmounted(() => { disposed = true; statusPoller.stop(); void api.disconnect().
             <p v-else class="footnote">连接设备后读取剩余空间。</p>
           </div>
           <dl><div><dt>当前状态</dt><dd>{{stateLabel}}</dd></div><div><dt>会话编号</dt><dd>{{status?.session??'—'}}</dd></div><div><dt>系统电压</dt><dd>{{status?(status.supplyMv/1000).toFixed(3)+' V':'—'}}</dd></div><div><dt>日志末地址</dt><dd>{{status?fmtBytes(status.end):'—'}}</dd></div><div><dt>已提交 / 队列</dt><dd>{{status?status.committed.toLocaleString()+' / '+status.queued:'—'}}</dd></div><div><dt>丢弃 / FIFO 丢失 / I/O</dt><dd>{{status?status.dropped+' / '+status.fifoLoss+' / '+status.ioErrors:'—'}}</dd></div><div><dt class="status-term-help">设备 UTC<HelpTip id="device-utc-help" label="设备 UTC">仅在你点击“校准 UTC”时用电脑系统时间校准，自动刷新不会改写设备时钟。RTC 使用内部 LSI，会随温度漂移，重启后未重新校准即无效。记录时间轴仍是会话相对时间。</HelpTip></dt><dd>{{utcText(timeStatus?.utcMs)}}</dd></div><div><dt>存储错误码</dt><dd>{{status?.error??'—'}}</dd></div></dl><div class="time-actions"><button class="secondary" :disabled="!connected||!free" @click="refreshTime"><RefreshCw :size="14"/>读取时间</button><button class="soft-button" :disabled="!idle||!free" @click="syncTime"><Check :size="14"/>校准 UTC</button></div></section>
-        <section class="card logs-card"><div class="card-heading"><div class="section-title"><Terminal :size="17"/><strong>操作日志</strong><span class="subtle-tag">{{logs.length}}</span></div><button title="导出操作日志" aria-label="导出操作日志" @click="downloadText('zjc-workbench.log',logs.map(l=>l.time+' ['+l.level+'] '+l.message).join('\n'))"><Download :size="16"/></button></div><div class="log-content"><div v-for="(entry,i) in [...logs].reverse()" :key="logs.length-i" class="log-entry" :class="entry.level"><time>{{entry.time}}</time><p>{{entry.message}}</p></div></div></section>
+        <section class="card logs-card"><div class="card-heading"><div class="section-title"><Terminal :size="17"/><strong>操作日志</strong><span class="subtle-tag">{{logs.length}}</span></div><div class="heading-actions"><button title="导出当前列表" aria-label="导出当前列表" :disabled="!logs.length" @click="downloadText('zjc-workbench.log',logs.map(l=>l.time+' ['+l.level+'] '+l.message).join('\n'))"><Download :size="16"/></button><button title="清空当前列表（不删除日志文件）" aria-label="清空当前列表" :disabled="!logs.length" @click="logs=[]"><Trash2 :size="16"/></button></div></div><div class="log-storage"><template v-if="desktop"><span>{{storageError?'保存异常':logPath?'自动保存已开启':'正在定位日志…'}}</span><button class="text-button" :disabled="!logPath" :title="logPath || '日志文件尚不可用'" @click="openLogFolder"><FolderOpen :size="15"/>打开日志目录</button></template><span v-else>浏览器演示 · 仅保留当前列表，可手动导出</span><p v-if="storageError" role="alert">{{storageError}}</p></div><div class="log-content"><div v-for="(entry,i) in [...logs].reverse()" :key="logs.length-i" class="log-entry" :class="entry.level"><time>{{entry.time}}</time><p>{{entry.message}}</p></div><p class="empty-logs" v-if="!logs.length">暂无日志</p></div></section>
         <div class="sidebar-bottom"><HardDrive :size="12"/>数据在本地处理 · 无自动上传</div>
       </aside>
     </div>
