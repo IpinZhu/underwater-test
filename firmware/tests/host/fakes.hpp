@@ -67,7 +67,6 @@ struct FakeNor final : uw::NorStorage {
 struct FakeSpi final : uw::SpiDevice {
     std::vector<std::vector<std::uint8_t>> transactions;
     bool busy{}, wel{}, fail{};
-    std::uint8_t id{0x1e};
     uw::Status exchange(const std::uint8_t *tx, std::uint8_t *rx, std::size_t n) override {
         transactions.emplace_back(tx, tx + n);
         std::fill_n(rx, n, 0);
@@ -81,11 +80,6 @@ struct FakeSpi final : uw::SpiDevice {
             rx[1] = 0xef;
             rx[2] = 0x40;
             rx[3] = 0x19;
-        } else if (tx[0] == 0x80) {
-            if (n > 1)
-                rx[1] = id;
-            if (n > 2)
-                rx[2] = id;
         }
         return uw::Status::ok;
     }

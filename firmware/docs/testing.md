@@ -9,19 +9,21 @@
 | core | CRC32标准向量、队列满/回绕、时间回绕、坐标映射合法性 |
 | pressure | 30BA压力单位、冷/热温补分支、CRC4、深度 |
 | flash | 0x13/0x12/0x21四字节地址、>16MiB、页边界/越界/忙 |
-| bmi protocol | 两路协议、加速度dummy byte、错误ID、总线失败 |
+| IMU protocol | ICM-42688-P单SPI接口及错误路径 |
 | page format | 小端序列化、CRC、尾部不完整页 |
 | recorder | 异步追加、排空、读回校验、重启追加 |
 | power loss | 脏扇区隔离、原有数据不被覆盖 |
 | failures | 读回损坏、编程超时、1024条队列溢出 |
 | console | 擦除确认词、数值溢出、尾部垃圾、超长行 |
-| IMU FIFO | 加速度帧头及陀螺仪批量解析 |
+| IMU FIFO | 标准六轴包解析及时间处理 |
 | pressure state | PROM加载、50Hz转换状态机、错误标定拒绝 |
 | magnetic | 初始化、DRDY读取、错误ID拒绝 |
 | storage limit | 最后可用页及满盘不回绕 |
 | settings | 范围、命令边界、CRC/尾标记恢复、I/O故障、16页回收及历史区保护 |
 | UTC/RTC | 公历闰年与2019/2100边界、十进制毫秒命令、RTC失效、亚秒相位、重启有效位清除及会话锚点 |
-| Python 7项 | 向量单位、PROM压力解码、CRC拒绝、缺少元数据保留原始值、UTC锚点/未校时/异常时间边界 |
+| Python | 向量单位、PROM压力解码、CRC拒绝、缺少元数据保留原始值、UTC锚点/未校时/异常时间边界 |
+
+ICM-42688-P迁移后的硬件采样、时间戳和轴映射尚未实板验证；以下为待执行的验收步骤。
 
 ## 上板测试构建
 

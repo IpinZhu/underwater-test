@@ -20,7 +20,7 @@ xmake f -c -p cross -a arm --host_tests=n --hardware_test=n --autostart=n -m rel
 xmake
 ```
 
-xmake run通过ST-Link烧录、校验、复位运行。仅预览命令、不连接硬件：
+`xmake run`通过OpenOCD和DAPLink（CMSIS-DAP，SWD）烧录、校验并复位目标板。仅预览命令、不连接硬件：
 
 ```powershell
 xmake run underwater preview
@@ -48,7 +48,7 @@ xmake通过makefile_luaparser/parser.lua读取mcu/Makefile的声明部分，不�
 app/                       主入口、配置、应用调度
 components/core/           状态、数据类型、CRC32、定长队列、坐标映射
 components/ports/          Clock/SpiDevice/I2cDevice/NorStorage接口
-components/bmi088/         IMU初始化、SPI协议、FIFO
+components/icm42688/       IMU初始化、SPI协议、FIFO
 components/lis2mdl/        地磁计初始化与数据读取
 components/ms5837/         PROM/CRC4、转换状态机、30BA温度补偿
 components/w25q256/        四字节寻址、异步NOR编程/擦除
@@ -72,7 +72,7 @@ mcu/                       CubeMX生成代码、Makefile、启动文件、链接
 
 当前生成配置仍有以下问题，因此保留mcu外的适配：
 
-- PA0/PA1被设成输出，改由板级层初始化为DRDY上升沿EXTI输入。
+- PA0改由板级层初始化为DRDY上升沿EXTI输入；PA1不用于IMU，禁用其EXTI。
 - 片选初值为低，板级层先预装高电平再配置输出。
 - SPI设成4位、约40MHz，初始化后改为8位、模式0、5MHz。
 - ADC采样时间2.5周期，初始化后改为247.5周期并校准。
@@ -122,25 +122,23 @@ python -m unittest discover -s tests/python -v
 
 ## 引脚与采样
 
-**IMU 迁移状态（2026-11-02）：目标改为 ICM-42688-P，本次仅更新文档，下面的引脚表、采样参数和时间戳实现仍描述现有 BMI088 固件。** ICM-42688-P 目标为单片选 PA4、INT1→PA0、加速度/陀螺仪均1000 Hz、±16 g / ±2000 deg/s；PA1 默认断开并禁用EXTI，IMU第9脚接GND，PB0释放；若选用INT2须按硬件说明改线。不兼容现有 BMI088 驱动与双路 FIFO 解析，不能直接换芯片后烧录当前固件。
-
-接线、驱动与日志迁移步骤见[硬件迁移清单](../hardware/README.md#icm42688-migration)。特别注意：Python 解码器仍把加速度硬编码为24/32768，上位机尚不接受±16 g元数据，必须一并适配后再使用新日志。
+当前固件使用ICM-42688-P单SPI和标准16字节六轴FIFO包。KiCad中器件为U110，第9脚接GND；PA4和PA0网络仍分别名为`ACC_CS_N`和`BMI088_INT1`。PA1、PB0保留旧网络名但固件不使用。接线及待验收事项见[硬件说明](../hardware/README.md#icm42688-migration)。Python与Rust按会话有效量程换算，支持旧24 g及新16 g；缺失或无效量程保留原始值。
 
 | 信号                 | 引脚/配置                   |
 | -------------------- | --------------------------- |
-| IMU加速度/陀螺仪片选 | PA4 / PB0                   |
+| IMU片选              | PA4 / ACC_CS_N              |
 | Flash片选            | PB1                         |
 | SPI SCK/MISO/MOSI    | PA5/PA6/PA7                 |
-| IMU INT1/INT3        | PA0/PA1                     |
+| IMU INT1             | PA0 / BMI088_INT1           |
 | I²C SCL/SDA         | PB6/PB7                     |
 | LIS2MDL DRDY         | PA8，当前通过状态寄存器轮询 |
 | USART1 TX/RX         | PA9/PA10，115200 8N1        |
 | 系统电压ADC          | PA3，100kΩ/100kΩ分压      |
 | SWD                  | PA13/PA14、NRST             |
 
-加速度1600Hz、±24g；陀螺仪1000Hz、±2000deg/s；地磁100Hz；压力目标50Hz、OSR4096，温度约10Hz。LIS2MDL七位地址0x1E，MS5837为0x76，HAL地址左移由适配层处理。
+加速度1000Hz、±16g；陀螺仪1000Hz、±2000deg/s；地磁100Hz；压力目标50Hz、OSR4096，温度约10Hz。LIS2MDL七位地址0x1E，MS5837为0x76，HAL地址左移由适配层处理。
 
-IMU使用硬件FIFO，每约2ms读取。应用队列容量1024条，NOR按256字节页异步写入并读回校验。FIFO样本时间由最近DRDY及标称周期回推；压力采用转换中点估计。日志标明估计时间，不作为已完成精密同步标定的数据。
+IMU使用硬件FIFO，每约2ms读取。应用队列容量1024条，NOR按256字节页异步写入并读回校验。FIFO样本时间由INT1快照或TIM2回退及标称周期回推；压力采用转换中点估计。日志标明估计时间，不作为已完成精密同步标定的数据。
 
 保存原生坐标，不猜测轴交换。AxisMap工具已提供，最终板坐标、地磁标定和姿态融合需另行验证。MS5837只实现30BA公式，不能直接用于02BA。
 
@@ -164,7 +162,7 @@ CSV示例（示意数据，非实测；实际CSV还包含单位、压力字段�
 ```csv
 session,type,time_us,flags
 1,acceleration,12500,5
-1,acceleration,13125,5
+1,acceleration,13500,5
 1,gyro,14000,5
 ```
 
@@ -172,8 +170,7 @@ session,type,time_us,flags
 
 | 数据       | 当前代码行为                                                 | 估计时间标志 |
 | ---------- | ------------------------------------------------------------ | ------------ |
-| 加速度     | ISR记录最近DRDY的TIM2值，按625µs周期及FIFO剩余帧数回推各帧  | 是           |
-| 陀螺仪     | ISR记录最近DRDY的TIM2值，按1000µs周期及FIFO剩余帧数回推各帧 | 是           |
+| 加速度、陀螺仪 | FIFO计数读取两侧快照最新INT1 DRDY；发生中断时重试一次，快照仍不一致、没有本会话DRDY或最近边沿已超过2ms时回退TIM2。按标称1000µs周期回推，同包两条记录时间相同 | 是 |
 | 地磁       | 从I²C读出新数据后取得TIM2计数                               | 是           |
 | 压力       | 结果处理这一轮的计时值减4550µs，估计OSR4096转换中点         | 是           |
 | 电压、诊断 | 本轮采集主循环入口的计时值                                   | 否           |

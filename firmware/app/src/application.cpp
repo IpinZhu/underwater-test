@@ -65,7 +65,7 @@ void Application::report_time() {
 }
 void Application::report() {
     char out[384]{};
-    const auto e = board::edges();
+    const auto e = board::imu_edge();
     std::snprintf(
         out, sizeof(out),
         "state=%s session=%lu end=%lu committed=%lu queued=%lu dropped=%lu fifo_loss=%lu io_errors=%lu "
@@ -78,8 +78,8 @@ void Application::report() {
         static_cast<unsigned long>(recorder_.queued()), static_cast<unsigned long>(recorder_.dropped()),
         static_cast<unsigned long>(fifo_losses_), static_cast<unsigned long>(io_errors_),
         static_cast<unsigned long>(acc_samples_), static_cast<unsigned long>(gyr_samples_),
-        static_cast<unsigned long>(mag_samples_), static_cast<unsigned long>(e.accel_count),
-        static_cast<unsigned long>(e.gyro_count), board::supply_mv(), unsigned(recorder_.error()));
+        static_cast<unsigned long>(mag_samples_), static_cast<unsigned long>(e.count),
+        static_cast<unsigned long>(e.count), board::supply_mv(), unsigned(recorder_.error()));
     text(out);
 }
 void Application::start() {
@@ -101,20 +101,21 @@ void Application::start() {
         return;
     }
     session_start_ = clock_.micros();
-    const auto s = imu_.reset_fifos();
+    const auto s = imu_.reset_fifo();
     if (!good(s)) {
         text("ERR FIFO reset\r\n");
         return;
     }
+    imu_start_edge_ = board::imu_edge().count;
     // Metadata v2: v1 fields plus a session-start UTC anchor at offsets 52..60.
     std::uint8_t metadata[64]{};
     std::memcpy(metadata, "UWCFG002", 8);
-    put16(metadata + 8, 1600);
-    put16(metadata + 10, 1000);
+    put16(metadata + 8, Icm42688::odr_hz);
+    put16(metadata + 10, Icm42688::odr_hz);
     put16(metadata + 12, 100);
     put16(metadata + 14, 50);
-    put16(metadata + 16, 24);
-    put16(metadata + 18, 2000);
+    put16(metadata + 16, Icm42688::accel_range_g);
+    put16(metadata + 18, Icm42688::gyro_range_dps);
     put32(metadata + 20, settings_.surface_pa);
     put32(metadata + 24, session_start_);
     const auto &c = pressure_.coefficients();
@@ -207,7 +208,12 @@ void Application::command(const Command &cmd) {
         char out[256]{};
         Vec3i a{}, g{}, m{};
         bool fresh{};
-        const auto as = imu_.acceleration(a), gs = imu_.angular_velocity(g);
+        ImuSample imu_sample{};
+        const auto imu_read = good(imu_status_) ? imu_.sample(imu_sample) : imu_status_;
+        a = imu_sample.accel;
+        g = imu_sample.gyro;
+        const auto as = good(imu_read) && !imu_sample.accel_valid ? Status::not_ready : imu_read;
+        const auto gs = good(imu_read) && !imu_sample.gyro_valid ? Status::not_ready : imu_read;
         const auto ms = mag_.sample(m, fresh);
         std::snprintf(out, sizeof(out),
                       "init imu=%u mag=%u pressure=%u flash=%u; read=%u/%u/%u acc=%d,%d,%d gyro=%d,%d,%d "
@@ -282,33 +288,39 @@ void Application::sample(std::uint32_t now) {
         recorder_.stop();
     if (due(now, next_fifo_)) {
         next_fifo_ = now + config::fifo_poll_us;
-        FifoBatch batch;
-        auto s = imu_.accel_fifo(batch);
-        auto e = board::edges();
-        if (!good(s))
+        // Pair the count with INT1 on both sides of the SPI transaction. Retry once if a
+        // DRDY arrives during the snapshot, then fall back to the count's host read time.
+        std::uint16_t bytes{};
+        auto before = board::imu_edge();
+        auto status = imu_.fifo_count(bytes);
+        auto after = board::imu_edge();
+        if (good(status) && before.count != after.count) {
+            before = after;
+            status = imu_.fifo_count(bytes);
+            after = board::imu_edge();
+        }
+        const auto count_read_time = clock_.micros();
+        const auto anchor = before.count == after.count && after.count != imu_start_edge_ &&
+                                    ImuBatch::edge_is_recent(after.time, count_read_time)
+                                ? after.time : count_read_time;
+        ImuBatch batch;
+        if (good(status))
+            status = imu_.read_fifo(bytes, batch);
+        fifo_losses_ += batch.lost;
+        if (!good(status))
             ++io_errors_;
-        else {
-            fifo_losses_ += batch.lost;
-            const auto anchor = e.accel_count ? e.accel_time : now;
-            for (unsigned i = 0; i < batch.count; ++i) {
-                const auto t = anchor - (batch.remaining + batch.count - 1 - i) * 625u;
-                recorder_.append(Record::vector(RecordType::acceleration, t - session_start_,
-                                                batch.samples[i],
-                                                native_axes | estimated_time | (batch.lost ? overflow : 0)));
+        for (unsigned i = 0; i < batch.count; ++i) {
+            const auto t = batch.time_at(anchor, i);
+            if (!due(t, session_start_))
+                continue;
+            const auto flags = native_axes | estimated_time | (batch.lost ? overflow : 0);
+            const auto &sample = batch.samples[i];
+            if (sample.accel_valid) {
+                recorder_.append(Record::vector(RecordType::acceleration, t - session_start_, sample.accel, flags));
                 ++acc_samples_;
             }
-        }
-        s = imu_.gyro_fifo(batch);
-        e = board::edges();
-        if (!good(s))
-            ++io_errors_;
-        else {
-            fifo_losses_ += batch.lost;
-            const auto anchor = e.gyro_count ? e.gyro_time : now;
-            for (unsigned i = 0; i < batch.count; ++i) {
-                const auto t = anchor - (batch.remaining + batch.count - 1 - i) * 1000u;
-                recorder_.append(Record::vector(RecordType::gyro, t - session_start_, batch.samples[i],
-                                                native_axes | estimated_time | (batch.lost ? overflow : 0)));
+            if (sample.gyro_valid) {
+                recorder_.append(Record::vector(RecordType::gyro, t - session_start_, sample.gyro, flags));
                 ++gyr_samples_;
             }
         }

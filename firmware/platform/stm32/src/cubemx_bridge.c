@@ -63,7 +63,7 @@ int uw_generated_rtc_initialize(void) {
 void uw_generated_initialize(void) {
     HAL_Init();
     SystemClock_Config();
-    // Do not call generated MX_GPIO_Init: it drives the IMU's DRDY pins as outputs.
+    // Do not call generated MX_GPIO_Init: it drives the IMU DRDY pin as an output.
     uw_board_gpio_init();
     MX_ADC1_Init();
     MX_I2C1_Init();
@@ -85,5 +85,5 @@ void uw_generated_initialize(void) {
         Error_Handler();
     if (HAL_ADCEx_Calibration_Start(&hadc1, ADC_SINGLE_ENDED) != HAL_OK)
         Error_Handler();
-    // Keep generated 100-kHz I2C timing. IMU FIFOs absorb these longer transactions.
+    // Keep generated 100-kHz I2C timing. The IMU FIFO absorbs these longer transactions.
 }

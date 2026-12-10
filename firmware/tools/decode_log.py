@@ -7,11 +7,23 @@ import struct
 import sys
 import zlib
 from pathlib import Path
+from typing import NamedTuple
 
 PAGE = 256
 MAGIC = 0x47505755
 MARKER = 0xC0DEC0DE
 TYPES = {1: "acceleration", 2: "gyro", 3: "magnetic", 4: "pressure", 5: "voltage", 6: "diagnostics"}
+
+ACCEL_RANGES = (2, 3, 4, 6, 8, 12, 16, 24)
+GYRO_RANGES = (125, 250, 500, 1000, 2000)
+
+class Metadata(NamedTuple):
+    coefficients: tuple[int, ...]
+    surface: int
+    utc_start_ms: int | None
+    accel_range: int
+    gyro_range: int
+
 
 def div(a: int, b: int) -> int:
     """C++ signed division truncates toward zero."""
@@ -42,8 +54,10 @@ def valid(page: bytes) -> bool:
             and marker == MARKER and zlib.crc32(page[:248]) == crc)
 
 def records(data: bytes, density: float = 997.0):
-    metadata: dict[int, tuple[tuple[int, ...], int, int | None]] = {}
+    metadata: dict[int, Metadata | None] = {}
+    bad_ranges: set[tuple[int, int]] = set()
     bad_time_sessions: set[int] = set()
+    pages = []
     for offset in range(0, len(data), PAGE):
         p = data[offset:offset + PAGE]
         if not valid(p):
@@ -53,24 +67,33 @@ def records(data: bytes, density: float = 997.0):
         session, = struct.unpack_from("<I", p, 12)
         if p[5] == 0:
             size, = struct.unpack_from("<H", p, 16)
-            if size >= 44 and p[20:28] in (b"UWCFG001", b"UWCFG002"):
+            meta = None
+            if size >= 44 and (p[20:28] == b"UWCFG001" or (p[20:28] == b"UWCFG002" and size >= 61)):
                 surface, = struct.unpack_from("<i", p, 40)
                 utc_start_ms = None
-                if p[20:28] == b"UWCFG002" and size >= 64 and p[80] == 1:
+                if p[20:28] == b"UWCFG002" and p[80] == 1:
                     utc_start_ms, = struct.unpack_from("<Q", p, 72)
                     if not 1577836800000 <= utc_start_ms < 4102444800000:
                         print(f"warning: invalid UTC anchor in session {session}", file=sys.stderr)
                         utc_start_ms = None
-                metadata[session] = (struct.unpack_from("<8H", p, 48), surface, utc_start_ms)
-            continue
-        if p[5] != 1:
-            continue
+                accel_range, gyro_range = struct.unpack_from("<HH", p, 36)
+                meta = Metadata(struct.unpack_from("<8H", p, 48), surface, utc_start_ms, accel_range, gyro_range)
+            if session in metadata and metadata[session] != meta:
+                print(f"warning: conflicting metadata in session {session}", file=sys.stderr)
+                meta = None
+            metadata[session] = meta
+        elif p[5] == 1:
+            pages.append(offset)
+    for offset in pages:
+        p = data[offset:offset + PAGE]
+        session, = struct.unpack_from("<I", p, 12)
+        meta = metadata.get(session)
         count, = struct.unpack_from("<H", p, 6)
         for i in range(count):
             r = p[20 + i * 12:32 + i * 12]
             kind, flags, time_us = struct.unpack_from("<BBI", r)
             row = {"session": session, "type": TYPES.get(kind, f"unknown_{kind}"), "time_us": time_us, "flags": flags}
-            utc_anchor = metadata.get(session, ((), 0, None))[2]
+            utc_anchor = meta.utc_start_ms if meta else None
             if utc_anchor is not None and time_us > 600000000 and session not in bad_time_sessions:
                 print(f"warning: session {session} has relative time beyond 600s; retain time_us without UTC conversion", file=sys.stderr)
                 bad_time_sessions.add(session)
@@ -82,15 +105,24 @@ def records(data: bytes, density: float = 997.0):
             if kind == 4:
                 d1, d2 = int.from_bytes(r[6:9], "little"), int.from_bytes(r[9:12], "little")
                 row.update(d1=d1, d2=d2)
-                if session in metadata:
-                    c, surface, _ = metadata[session]
-                    pa, temp = compensate(c, d1, d2)
-                    row.update(pressure_pa=pa, temperature_c=temp / 100, depth_m=(pa - surface) / (density * 9.80665))
+                if meta:
+                    pa, temp = compensate(meta.coefficients, d1, d2)
+                    row.update(pressure_pa=pa, temperature_c=temp / 100, depth_m=(pa - meta.surface) / (density * 9.80665))
             else:
                 xyz = struct.unpack_from("<3h", r, 6)
                 row.update(zip(("raw_x", "raw_y", "raw_z"), xyz))
-                scale, units = {1: (24 / 32768, "g"), 2: (2000 / 32768, "deg/s"), 3: (0.15, "uT"),
-                                5: (1, "mV"), 6: (1, "count")}.get(kind, (1, "raw"))
+                if kind in (1, 2):
+                    supported, units = (ACCEL_RANGES, "g") if kind == 1 else (GYRO_RANGES, "deg/s")
+                    full_scale = (meta.accel_range if kind == 1 else meta.gyro_range) if meta else None
+                    if full_scale not in supported:
+                        if (session, kind) not in bad_ranges:
+                            print(f"warning: missing or unsupported {TYPES[kind]} range in session {session}; retaining raw values", file=sys.stderr)
+                            bad_ranges.add((session, kind))
+                        yield row
+                        continue
+                    scale = full_scale / 32768
+                else:
+                    scale, units = {3: (0.15, "uT"), 5: (1, "mV"), 6: (1, "count")}.get(kind, (1, "raw"))
                 row.update(zip(("x", "y", "z"), (v * scale for v in xyz)))
                 row["units"] = units
             yield row

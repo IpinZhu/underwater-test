@@ -1,3 +1,4 @@
+from contextlib import redirect_stderr
 import csv
 from datetime import datetime, timezone
 import importlib.util
@@ -18,12 +19,41 @@ def page(kind, session, payload, count=0):
     return bytes(data)
 
 class DecodeTests(unittest.TestCase):
-    def test_native_vector_units(self):
+    def test_mixed_old_and_new_imu_ranges(self):
         rec = struct.pack("<BBIhhh", 1, 5, 12345, 16384, -16384, 0)
-        rows = list(decoder.records(page(1, 1, rec, 1)))
-        self.assertEqual(rows[0]["x"], 12)
+        gyro = struct.pack("<BBIhhh", 2, 5, 12345, 16384, 0, 0)
+        old = bytearray(64)
+        old[:8] = b"UWCFG001"
+        struct.pack_into("<HH", old, 16, 24, 2000)
+        new = bytearray(old)
+        new[:8] = b"UWCFG002"
+        struct.pack_into("<HH", new, 16, 16, 2000)
+        log = page(0, 1, old) + page(1, 1, rec + gyro, 2)
+        log += page(0, 2, new) + page(1, 2, rec + gyro, 2)
+        rows = list(decoder.records(log))
+        self.assertEqual([r["x"] for r in rows], [12, 1000, 8, 1000])
+        self.assertEqual([r["raw_x"] for r in rows], [16384] * 4)
         self.assertEqual(rows[0]["y"], -12)
         self.assertEqual(rows[0]["time_us"], 12345)
+        self.assertEqual(rows[2]["units"], "g")
+
+    def test_missing_invalid_and_conflicting_imu_ranges_stay_raw(self):
+        rec = struct.pack("<BBIhhh", 1, 5, 12345, 2048, -2048, 0)
+        invalid = b"UWCFG001" + bytes(56)
+        other = bytearray(invalid)
+        struct.pack_into("<HH", other, 16, 16, 2000)
+        log = page(1, 1, rec * 2, 2) + page(0, 2, invalid) + page(1, 2, rec, 1)
+        log += page(0, 3, other) + page(1, 3, rec, 1) + page(0, 3, invalid)
+        warnings = io.StringIO()
+        with redirect_stderr(warnings):
+            rows = list(decoder.records(log))
+        self.assertEqual(len(rows), 4)
+        for row in rows:
+            self.assertEqual(row["raw_x"], 2048)
+            self.assertNotIn("x", row)
+            self.assertNotIn("units", row)
+        self.assertEqual(warnings.getvalue().count("unsupported acceleration range"), 3)
+
     def test_pressure_metadata(self):
         meta = bytearray(64)
         meta[:8] = b"UWCFG001"
@@ -49,6 +79,7 @@ class DecodeTests(unittest.TestCase):
         epoch_ms = int(datetime(2026, 10, 27, tzinfo=timezone.utc).timestamp() * 1000)
         meta = bytearray(64)
         meta[:8] = b"UWCFG002"
+        struct.pack_into("<HH", meta, 16, 16, 2000)
         struct.pack_into("<Q", meta, 52, epoch_ms)
         meta[60] = 1
         rec = struct.pack("<BBIhhh", 1, 5, 1234567, 0, 0, 0)
@@ -71,6 +102,7 @@ class DecodeTests(unittest.TestCase):
     def test_utc_not_invented_for_wrapped_relative_time(self):
         meta = bytearray(64)
         meta[:8] = b"UWCFG002"
+        struct.pack_into("<HH", meta, 16, 16, 2000)
         struct.pack_into("<Q", meta, 52, 1793059200000)
         meta[60] = 1
         rec = struct.pack("<BBIhhh", 1, 5, 4294967200, 0, 0, 0)
@@ -81,6 +113,7 @@ class DecodeTests(unittest.TestCase):
     def test_invalid_utc_anchor_is_not_trusted(self):
         meta = bytearray(64)
         meta[:8] = b"UWCFG002"
+        struct.pack_into("<HH", meta, 16, 16, 2000)
         struct.pack_into("<Q", meta, 52, 0)
         meta[60] = 1
         rec = struct.pack("<BBIhhh", 1, 5, 1000, 0, 0, 0)

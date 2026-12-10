@@ -1,5 +1,5 @@
 #include "fakes.hpp"
-#include "uw/bmi088.hpp"
+#include "uw/icm42688.hpp"
 #include "uw/lis2mdl.hpp"
 #include "uw/ms5837.hpp"
 #include "uw/recording.hpp"
@@ -58,43 +58,155 @@ struct SensorI2c : uw::I2cDevice {
         return uw::Status::ok;
     }
 };
-struct FifoSpi : uw::SpiDevice {
-    bool accel;
-    explicit FifoSpi(bool a) : accel(a) {}
+struct ImuSpi : uw::SpiDevice {
+    explicit ImuSpi(FakeClock &c) : clock(c) { registers[0x76] = 2; }
+    FakeClock &clock;
+    std::array<std::uint8_t, 128> registers{};
+    std::vector<std::uint8_t> fifo;
+    std::uint8_t id{0x47}, reject_write{0xff};
+    bool fail{}, fail_fifo{}, reset_ok{true};
+    unsigned flushes{};
+    std::uint32_t reset_at{}, power_on_at{};
+
     uw::Status exchange(const std::uint8_t *tx, std::uint8_t *rx, std::size_t n) override {
         std::fill_n(rx, n, 0);
-        const unsigned offset = accel ? 2 : 1;
-        if (accel && tx[0] == 0xa4)
-            rx[2] = 14;
-        else if (!accel && tx[0] == 0x8e)
-            rx[1] = 2;
-        else if ((accel && tx[0] == 0xa6) || (!accel && tx[0] == 0xbf)) {
-            unsigned p = offset;
-            for (unsigned i = 0; i < 2; ++i) {
-                if (accel)
-                    rx[p++] = 0x84;
-                uw::put16(rx + p, i + 1);
-                uw::put16(rx + p + 2, -2);
-                uw::put16(rx + p + 4, 300);
-                p += 6;
-            }
-        } else
+        auto reg = tx[0] & 0x7f;
+        const bool read = tx[0] & 0x80;
+        if (fail || (fail_fifo && reg == 0x30))
             return uw::Status::io;
+        if (reg != 0x76)
+            REQUIRE(registers[0x76] == 0);
+        if (reset_at)
+            REQUIRE(clock.now - reset_at >= 1000);
+        if (power_on_at && !read)
+            REQUIRE(clock.now - power_on_at >= 200);
+        if (!read) {
+            REQUIRE(n == 2);
+            if (reg != reject_write)
+                registers[reg] = tx[1];
+            if (reg == 0x11) {
+                reset_at = clock.now;
+                registers[0x2d] = reset_ok ? 0x10 : 0;
+            } else if (reg == 0x4e) {
+                power_on_at = clock.now;
+            } else if (reg == 0x4b) {
+                REQUIRE(registers[0x16] == 0 && tx[1] == 0x02);
+                fifo.clear();
+                ++flushes;
+            }
+        } else if (reg == 0x75) {
+            REQUIRE(n == 2);
+            rx[1] = id;
+        } else if (reg == 0x2e) {
+            REQUIRE(n == 3);
+            rx[1] = fifo.size() >> 8;
+            rx[2] = fifo.size();
+        } else if (reg == 0x30) {
+            REQUIRE(n > 1 && n - 1 <= fifo.size());
+            std::copy_n(fifo.begin(), n - 1, rx + 1);
+            fifo.erase(fifo.begin(), fifo.begin() + n - 1);
+        } else {
+            std::copy_n(registers.begin() + reg, n - 1, rx + 1);
+            if (reg == 0x2d)
+                registers[reg] = 0;
+        }
         return uw::Status::ok;
     }
+
+    void append(std::uint8_t header = 0x68, bool invalid_accel = false) {
+        const std::uint8_t raw[]{header, std::uint8_t(invalid_accel ? 0x80 : 0x08), 0x00,
+                                 0xff, 0xfe, 0x01, 0x2c, 0xfe, 0x00, 0x00, 0x01, 0x12, 0x34,
+                                 0xff, 0xfe, 0xff};
+        fifo.insert(fifo.end(), raw, raw + sizeof(raw));
+    }
 };
+
+void test_imu_initialize() {
+    FakeClock clock;
+    ImuSpi spi(clock);
+    uw::Icm42688 imu(spi, clock);
+    spi.id = 0;
+    REQUIRE(imu.initialize() == uw::Status::wrong_device);
+    spi.id = 0x47;
+    spi.reset_ok = false;
+    REQUIRE(imu.initialize() == uw::Status::timeout);
+    spi.reset_ok = true;
+    spi.fail = true;
+    REQUIRE(imu.initialize() == uw::Status::io);
+    spi.fail = false;
+    spi.reject_write = 0x50;
+    REQUIRE(imu.initialize() == uw::Status::corrupt);
+    spi.reject_write = 0xff;
+    REQUIRE(uw::good(imu.initialize()));
+    REQUIRE(spi.registers[0x4e] == 0x0f && spi.registers[0x4f] == 0x06 && spi.registers[0x50] == 0x06);
+    REQUIRE(spi.registers[0x64] == 0 && spi.registers[0x65] == 0x08 && spi.registers[0x5f] == 0x47);
+    REQUIRE(clock.now - spi.power_on_at >= 50000);
+    spi.registers[0x20] = 0x42;
+    spi.registers[0x25] = 0xf1;
+    uw::ImuSample sample;
+    REQUIRE(uw::good(imu.sample(sample)) && sample.accel.x == 0x42 && sample.gyro.x == -3840);
+    std::puts("PASS ICM-42688-P single SPI, reset, bank, ID, config readback and direct registers");
+}
+
+void test_imu_fifo() {
+    FakeClock clock;
+    ImuSpi spi(clock);
+    uw::Icm42688 imu(spi, clock);
+    REQUIRE(uw::good(imu.initialize()));
+    spi.append();
+    REQUIRE(uw::good(imu.reset_fifo()));
+    const auto read = [&imu](uw::ImuBatch &batch) {
+        std::uint16_t bytes{};
+        REQUIRE(uw::good(imu.fifo_count(bytes)));
+        return imu.read_fifo(bytes, batch);
+    };
+    uw::ImuBatch batch;
+    REQUIRE(uw::good(read(batch)) && batch.count == 0);
+    spi.append();
+    spi.append(0x68, true);
+    spi.append(0x69);
+    REQUIRE(uw::good(read(batch)) && batch.count == 3 && batch.lost == 2);
+    REQUIRE(batch.samples[0].accel.x == 2048 && batch.samples[0].accel.y == -2);
+    REQUIRE(batch.samples[0].gyro.x == -512 && batch.samples[0].gyro.z == 0x1234);
+    REQUIRE(!batch.samples[1].accel_valid && batch.samples[1].gyro_valid);
+    REQUIRE(batch.samples[2].accel_valid && !batch.samples[2].gyro_valid);
+    REQUIRE(batch.time_at(500, 0) == std::uint32_t(500 - 2000));
+    REQUIRE(batch.time_at(500, 2) == 500);
+    REQUIRE(uw::ImuBatch::edge_is_recent(0xfffffff0u, 500));
+    REQUIRE(!uw::ImuBatch::edge_is_recent(500, 2501));
+    REQUIRE(uw::due(batch.time_at(500, 1), 0xfffff800u));
+    REQUIRE(!uw::due(batch.time_at(500, 0), 0xfffffc00u));
+    for (unsigned i = 0; i < 18; ++i)
+        spi.append();
+    std::uint16_t bytes{};
+    REQUIRE(uw::good(imu.fifo_count(bytes)) && bytes == 288);
+    spi.append(); // New frame after the snapshot is not part of this batch.
+    REQUIRE(uw::good(imu.read_fifo(bytes, batch)) && batch.count == 16 && batch.remaining == 2);
+    REQUIRE(batch.time_at(20000, 15) == 18000);
+    REQUIRE(uw::good(read(batch)) && batch.count == 3 && batch.remaining == 0);
+    for (auto header : {0x78, 0x40, 0x80}) {
+        spi.append(header);
+        REQUIRE(uw::good(read(batch)) && batch.count == 0 && batch.lost == 1 && spi.fifo.empty());
+    }
+    spi.fifo.push_back(0x68);
+    REQUIRE(uw::good(read(batch)) && batch.lost == 1 && spi.fifo.empty());
+    spi.append();
+    spi.registers[0x2d] = 0x02;
+    REQUIRE(uw::good(read(batch)) && batch.lost == 1 && batch.count == 0 && spi.fifo.empty());
+    spi.append();
+    spi.fail_fifo = true;
+    REQUIRE(read(batch) == uw::Status::io && batch.lost == 1);
+    spi.fail_fifo = false;
+    REQUIRE(uw::good(read(batch)) && batch.count == 0 && spi.fifo.empty());
+    spi.append();
+    REQUIRE(uw::good(read(batch)) && batch.count == 1 && batch.lost == 0);
+    std::puts("PASS ICM-42688-P FIFO batching, snapshot, headers, invalid samples, timer wrap and recovery");
+}
 } // namespace
 unsigned extra_sensor_tests() {
+    test_imu_initialize();
+    test_imu_fifo();
     FakeClock clock;
-    FifoSpi acc(true), gyro(false);
-    uw::Bmi088 imu(acc, gyro, clock);
-    uw::FifoBatch batch;
-    REQUIRE(uw::good(imu.accel_fifo(batch)));
-    REQUIRE(batch.count == 2 && batch.remaining == 0);
-    REQUIRE(batch.samples[0].x == 1 && batch.samples[1].x == 2 && batch.samples[0].y == -2);
-    REQUIRE(uw::good(imu.gyro_fifo(batch)));
-    REQUIRE(batch.count == 2 && batch.samples[1].z == 300);
-    std::puts("PASS BMI088 acceleration header parsing and gyro FIFO batches");
     SensorI2c bus;
     uw::Ms5837 pressure(bus, clock);
     REQUIRE(uw::good(pressure.initialize()));
@@ -136,5 +248,5 @@ unsigned extra_sensor_tests() {
     REQUIRE(!recorder.busy() && recorder.end_address() == 4096);
     REQUIRE(recorder.start(nullptr, 0) == uw::Status::full);
     std::puts("PASS final-sector capacity boundary and no wraparound overwrite");
-    return 4;
+    return 5;
 }

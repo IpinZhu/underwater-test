@@ -12,7 +12,7 @@
 #include "uw_board.hpp"
 #include <new>
 namespace {
-volatile std::uint32_t acc_time{}, gyr_time{}, acc_count{}, gyr_count{};
+volatile std::uint32_t imu_time{}, imu_count{};
 bool rtc_ready{};
 std::array<std::uint8_t, 2048> tx_ring{};
 volatile std::uint32_t tx_head{}, tx_tail{}, tx_inflight{};
@@ -28,22 +28,28 @@ extern "C" void uw_board_gpio_init(void) {
     __HAL_RCC_GPIOB_CLK_ENABLE();
     // Preload CS high BEFORE making pins outputs.
     HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, GPIO_PIN_SET);
-    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_0 | GPIO_PIN_1, GPIO_PIN_SET);
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_1, GPIO_PIN_SET);
     GPIO_InitTypeDef gpio{};
     gpio.Pin = GPIO_PIN_4;
     gpio.Mode = GPIO_MODE_OUTPUT_PP;
     gpio.Pull = GPIO_NOPULL;
     gpio.Speed = GPIO_SPEED_FREQ_HIGH;
     HAL_GPIO_Init(GPIOA, &gpio);
-    gpio.Pin = GPIO_PIN_0 | GPIO_PIN_1;
+    gpio.Pin = GPIO_PIN_1;
     HAL_GPIO_Init(GPIOB, &gpio);
-    gpio.Pin = GPIO_PIN_0 | GPIO_PIN_1;
+    gpio.Pin = GPIO_PIN_0;
     gpio.Mode = GPIO_MODE_IT_RISING;
     gpio.Pull = GPIO_PULLDOWN;
     HAL_GPIO_Init(GPIOA, &gpio);
     gpio.Pin = GPIO_PIN_8;
     gpio.Mode = GPIO_MODE_INPUT;
     HAL_GPIO_Init(GPIOA, &gpio);
+    gpio.Pin = GPIO_PIN_1;
+    gpio.Mode = GPIO_MODE_ANALOG;
+    gpio.Pull = GPIO_NOPULL;
+    HAL_GPIO_Init(GPIOA, &gpio);
+    gpio.Pin = GPIO_PIN_0;
+    HAL_GPIO_Init(GPIOB, &gpio);
 }
 namespace uw::board {
 void initialize() {
@@ -58,8 +64,7 @@ void initialize() {
     TIM2->CR1 = TIM_CR1_CEN;
     HAL_NVIC_SetPriority(EXTI0_IRQn, 1, 0);
     HAL_NVIC_EnableIRQ(EXTI0_IRQn);
-    HAL_NVIC_SetPriority(EXTI1_IRQn, 1, 0);
-    HAL_NVIC_EnableIRQ(EXTI1_IRQn);
+    HAL_NVIC_DisableIRQ(EXTI1_IRQn);
     HAL_NVIC_SetPriority(USART1_IRQn, 3, 0);
     HAL_NVIC_EnableIRQ(USART1_IRQn);
 }
@@ -102,10 +107,10 @@ bool StmRtc::read(UtcCalendar &date, std::uint16_t &ticks) {
     ticks = static_cast<std::uint16_t>(249u - time.SubSeconds);
     return true;
 }
-Edges edges() {
+ImuEdge imu_edge() {
     const auto mask = __get_PRIMASK();
     __disable_irq();
-    Edges e{acc_time, gyr_time, acc_count, gyr_count};
+    const ImuEdge e{imu_time, imu_count};
     __set_PRIMASK(mask);
     return e;
 }
@@ -125,7 +130,7 @@ Status StmSpi::exchange(const std::uint8_t *tx, std::uint8_t *rx, std::size_t n)
     if (!tx || !rx || !n || n > 65535)
         return Status::invalid;
     HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, GPIO_PIN_SET);
-    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_0 | GPIO_PIN_1, GPIO_PIN_SET);
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_1, GPIO_PIN_SET);
     HAL_GPIO_WritePin(port_, pin_, GPIO_PIN_RESET);
     const auto s =
         HAL_SPI_TransmitReceive(&hspi1, const_cast<std::uint8_t *>(tx), rx, static_cast<std::uint16_t>(n), 5);
@@ -183,15 +188,10 @@ void Serial::poll() {
 }
 } // namespace uw::board
 extern "C" void EXTI0_IRQHandler(void) { HAL_GPIO_EXTI_IRQHandler(GPIO_PIN_0); }
-extern "C" void EXTI1_IRQHandler(void) { HAL_GPIO_EXTI_IRQHandler(GPIO_PIN_1); }
 extern "C" void HAL_GPIO_EXTI_Callback(std::uint16_t pin) {
     if (pin == GPIO_PIN_0) {
-        acc_time = TIM2->CNT;
-        acc_count = acc_count + 1;
-    }
-    if (pin == GPIO_PIN_1) {
-        gyr_time = TIM2->CNT;
-        gyr_count = gyr_count + 1;
+        imu_time = TIM2->CNT;
+        imu_count = imu_count + 1;
     }
 }
 extern "C" void USART1_IRQHandler(void) { HAL_UART_IRQHandler(&huart1); }

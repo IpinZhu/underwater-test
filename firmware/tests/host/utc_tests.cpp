@@ -39,7 +39,7 @@ std::uint64_t le64(const std::uint8_t *p) {
 }
 void test_calendar() {
     uw::UtcCalendar date{};
-    for (std::uint64_t epoch : {uw::utc_min_ms, 1709164799999ull, 1709251200000ull, 4102444799999ull}) {
+    for (auto epoch : std::array<std::uint64_t, 4>{uw::utc_min_ms, 1709164799999, 1709251200000, 4102444799999}) {
         CHECK(uw::utc_to_calendar(epoch, date));
         std::uint64_t seconds{};
         CHECK(uw::utc_from_calendar(date, seconds));
