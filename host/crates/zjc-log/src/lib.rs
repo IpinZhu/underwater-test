@@ -301,6 +301,9 @@ fn pressure(coefficients: &[u16; 8], d1: u32, d2: u32) -> (f64, f64) {
     )
 }
 
+const ACCEL_RANGES: [u16; 8] = [2, 3, 4, 6, 8, 12, 16, 24];
+const GYRO_RANGES: [u16; 5] = [125, 250, 500, 1000, 2000];
+
 fn row(record: &[u8], session: u32, metadata: Option<&Option<Metadata>>, density: f64) -> LogRow {
     let kind = match record[0] {
         1 => "acceleration".into(),
@@ -361,17 +364,15 @@ fn row(record: &[u8], session: u32, metadata: Option<&Option<Metadata>>, density
         row.raw_z = Some(raw[2]);
         let scale = match record[0] {
             1 => match metadata {
-                Some(Some(meta)) if [3, 6, 12, 24].contains(&meta.acceleration_range) => {
+                Some(Some(meta)) if ACCEL_RANGES.contains(&meta.acceleration_range) => {
                     Some((f64::from(meta.acceleration_range) / 32768.0, "g"))
                 }
-                None => Some((24.0 / 32768.0, "g")),
                 _ => None,
             },
             2 => match metadata {
-                Some(Some(meta)) if [125, 250, 500, 1000, 2000].contains(&meta.gyro_range) => {
+                Some(Some(meta)) if GYRO_RANGES.contains(&meta.gyro_range) => {
                     Some((f64::from(meta.gyro_range) / 32768.0, "deg/s"))
                 }
-                None => Some((2000.0 / 32768.0, "deg/s")),
                 _ => None,
             },
             3 => Some((0.15, "uT")),
@@ -497,11 +498,6 @@ pub fn analysis_packet(data: &[u8], session: u32) -> Result<Vec<u8>, String> {
             invalid_time += 1;
             return Ok(());
         }
-        // Analysis must not infer accelerometer/gyro scales from missing metadata.
-        if kind < 3 && meta.is_none() {
-            unknown_units += 1;
-            return Ok(());
-        }
         let (Some(x), Some(y), Some(z)) = (row.x, row.y, row.z) else {
             unknown_units += 1;
             return Ok(());
@@ -558,11 +554,12 @@ pub fn decode(data: &[u8], density: f64, session: Option<u32>) -> Result<LogView
         );
     }
     if metadata.is_none() && record_count > 0 {
-        scan.warnings.add("缺少所选会话的元数据；向量按 v1 固定量程（±24 g、±2000 deg/s）换算，压力仅保留 D1/D2。");
+        scan.warnings
+            .add("缺少所选会话的元数据；IMU 仅保留原始计数，压力仅保留 D1/D2。");
     }
     if let Some(Some(meta)) = metadata {
-        if ![3, 6, 12, 24].contains(&meta.acceleration_range)
-            || ![125, 250, 500, 1000, 2000].contains(&meta.gyro_range)
+        if !ACCEL_RANGES.contains(&meta.acceleration_range)
+            || !GYRO_RANGES.contains(&meta.gyro_range)
         {
             scan.warnings
                 .add("元数据包含不受支持的 IMU 量程；对应通道只保留原始值，不猜测单位换算。");

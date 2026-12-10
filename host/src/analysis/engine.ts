@@ -7,7 +7,7 @@ export function validateMap(map:AxisMap,proper=false){
   if(!Array.isArray(map)||map.length!==3||map.some(v=>!Number.isInteger(v)||Math.abs(v)<1||Math.abs(v)>3)||new Set(map.map(Math.abs)).size!==3)throw new Error('轴映射必须恰好包含 X、Y、Z 各一次');
   const a=map.map(v=>[0,1,2].map(j=>j===Math.abs(v)-1?Math.sign(v):0));
   const det=a[0][0]*(a[1][1]*a[2][2]-a[1][2]*a[2][1])-a[0][1]*(a[1][0]*a[2][2]-a[1][2]*a[2][0])+a[0][2]*(a[1][0]*a[2][1]-a[1][1]*a[2][0]);
-  if(proper&&det<0)throw new Error('BMI088 轴映射必须保持右手系；地磁原生轴可单独修正手性');
+  if(proper&&det<0)throw new Error('IMU 轴映射必须保持右手系；地磁原生轴可单独修正手性');
   return det;
 }
 export const mapVector=(v:number[],map:AxisMap):Vec3=>map.map(axis=>Math.sign(axis)*v[Math.abs(axis)-1]) as Vec3;
@@ -69,7 +69,7 @@ function latest(s:Stream,index:number,t:number):number {while(index+1<s.t.length
 export function analyze(input:AnalysisInput,o:AnalysisOptions,calibration:Calibration|null,onProgress:(ratio:number)=>void=()=>{}):AnalysisResult{
   validateOptions(o);
   if(!input.meta.simulated && validateMap(o.magMap)!==-1)throw new Error('原生 LIS2MDL 为左手坐标系，地磁映射必须包含手性修正，并由实板方向验证');
-  if(!input.meta.simulated && o.accMap.some((v,i)=>v!==o.gyroMap[i]))throw new Error('同一 BMI088 的加速度与陀螺必须使用相同的安装轴映射');
+  if(!input.meta.simulated && o.accMap.some((v,i)=>v!==o.gyroMap[i]))throw new Error('同一 IMU 的加速度与陀螺必须使用相同的安装轴映射');
   if(calibration)validateCalibration(calibration);else if(!o.allowUncalibrated)throw new Error('请先拟合或导入地磁校准；未经校准仅可在明确勾选后进行调试分析');
   if(!input.acceleration.t.length||!input.gyro.t.length||!input.magnetic.t.length)throw new Error('所选会话缺少有明确单位的三轴加速度、陀螺或地磁记录');
   const fa=filterStream(input.acceleration,o.accMap,o,1,null),fg=filterStream(input.gyro,o.gyroMap,o,2,null,input.meta.gyroRange),fm=filterStream(input.magnetic,o.magMap,o,3,calibration);

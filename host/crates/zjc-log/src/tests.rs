@@ -47,7 +47,7 @@ fn pressure_record(d1: u32, d2: u32) -> [u8; 12] {
 }
 
 #[test]
-fn reference_crc_and_vector_units_match_python_decoder() {
+fn missing_metadata_preserves_raw_vector_without_units() {
     assert_eq!(crc32(b"123456789"), 0xcbf43926);
     let log = make_page(1, 7, 1, &vector(1, 12345, [16384, -16384, 0]), 1);
     let view = decode(&log, 997.0, None).unwrap();
@@ -55,8 +55,9 @@ fn reference_crc_and_vector_units_match_python_decoder() {
     assert_eq!(view.record_count, 1);
     let row = &view.preview[0];
     assert_eq!(row.raw_x, Some(16384));
-    assert_eq!(row.x, Some(12.0));
-    assert_eq!(row.y, Some(-12.0));
+    assert_eq!(row.x, None);
+    assert_eq!(row.raw_y, Some(-16384));
+    assert_eq!(row.units, None);
     assert_eq!(row.time_us, 12345);
     assert!(view.warnings.iter().any(|w| w.contains("缺少")));
 }
@@ -70,6 +71,51 @@ fn metadata_controls_imu_ranges_without_changing_raw_values() {
     assert_eq!(view.preview[0].x, Some(3.0));
     assert_eq!(view.preview[1].x, Some(250.0));
     assert_eq!(view.preview[0].raw_x, Some(16384));
+}
+
+#[test]
+fn mixed_24g_and_16g_sessions_use_their_own_range_in_all_consumers() {
+    let mut log = metadata(1, 24, 2000).to_vec();
+    let records = [
+        vector(1, 12345, [16384, -16384, 0]),
+        vector(2, 12345, [16384, 0, 0]),
+    ]
+    .concat();
+    log.extend(make_page(1, 1, 1, &records, 2));
+    let mut current = metadata_v2(2, 1793059200000, 1);
+    current[36..38].copy_from_slice(&16u16.to_le_bytes());
+    let checksum = crc32(&current[..248]);
+    current[248..252].copy_from_slice(&checksum.to_le_bytes());
+    log.extend(current);
+    log.extend(make_page(1, 2, 3, &records, 2));
+    for (session, range, scaled) in [(1, 24, 12.0), (2, 16, 8.0)] {
+        let view = decode(&log, 997.0, Some(session)).unwrap();
+        assert_eq!(view.preview[0].raw_x, Some(16384));
+        assert_eq!(view.preview[0].x, Some(scaled));
+        assert_eq!(view.preview[1].x, Some(1000.0));
+        let series = view
+            .series
+            .iter()
+            .find(|s| s.key == "acceleration.x")
+            .unwrap();
+        assert_eq!(series.points[0].value, scaled);
+        let mut csv = Vec::new();
+        write_csv(&log, 997.0, Some(session), &mut csv).unwrap();
+        let csv = String::from_utf8(csv).unwrap();
+        assert!(csv.contains(&format!(",16384,-16384,0,{scaled},-{scaled},0,g,")));
+        let packet = analysis_packet(&log, session).unwrap();
+        let (header, samples_offset) = packet_header(&packet);
+        assert_eq!(header["accelerationRange"], range);
+        assert_eq!(header["unknownUnits"], 0);
+        assert_eq!(
+            f32::from_le_bytes(
+                packet[samples_offset + 8..samples_offset + 12]
+                    .try_into()
+                    .unwrap()
+            ),
+            scaled as f32
+        );
+    }
 }
 
 #[test]
@@ -235,7 +281,8 @@ fn invalid_time_and_unknown_records_are_preserved_with_warning() {
         vector(99, 10, [7, 8, 9]),
     ]
     .concat();
-    let log = make_page(1, 1, 0, &records, 2);
+    let mut log = metadata(1, 24, 2000).to_vec();
+    log.extend(make_page(1, 1, 1, &records, 2));
     let view = decode(&log, 997.0, None).unwrap();
     assert_eq!(view.preview[0].time_us, u32::MAX - 100);
     assert_eq!(view.preview[1].kind, "unknown_99");

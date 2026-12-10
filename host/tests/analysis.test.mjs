@@ -68,7 +68,7 @@ test('FIFO overflow and original gyro saturation cannot be hidden by lowpass pre
   const r=analyze(d,opts({filter:'lowpass'}),null);
   assert(r.counts.overflowOrNonfinite>=1);assert.equal(r.counts.gyroClipped,1);assert(r.counts.segments>=3);
 });
-test('real LIS2MDL data must have a handedness correction and matching BMI088 maps',()=>{
+test('real LIS2MDL data must have a handedness correction and matching IMU maps',()=>{
   const d=input();d.meta.simulated=false;
   assert.throws(()=>analyze(d,opts(),null),/左手/);
   for(let i=0;i<d.magnetic.v.length;i+=3)d.magnetic.v[i]*=-1;

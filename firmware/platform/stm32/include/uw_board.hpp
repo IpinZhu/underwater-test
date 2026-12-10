@@ -23,10 +23,10 @@ int uw_generated_rtc_initialize(void);
 }
 namespace uw::board {
 void initialize();
-struct Edges {
-    std::uint32_t accel_time, gyro_time, accel_count, gyro_count;
+struct ImuEdge {
+    std::uint32_t time, count;
 };
-Edges edges();
+ImuEdge imu_edge();
 std::uint16_t supply_mv();
 class StmClock final : public Clock {
 public:

@@ -19,7 +19,7 @@ end
 if has_config("host_tests") then
     target("tests")
         set_kind("binary")
-        add_files("components/*/src/*.cpp", "tests/host/*.cpp")
+        add_files("components/*/src/*.cpp|bmi088/src/*.cpp", "tests/host/*.cpp")
         component_headers()
         add_includedirs("tests/host")
         add_cxxflags("-Wall", "-Wextra", "-Werror", {force = true})
@@ -43,7 +43,7 @@ else
         set_kind("binary")
         set_filename("underwater.elf")
         set_toolchains("cubemx-gcc")
-        add_files("app/src/*.cpp", "components/*/src/*.cpp", "platform/stm32/src/*.cpp", "platform/stm32/src/*.c")
+        add_files("app/src/*.cpp", "components/*/src/*.cpp|bmi088/src/*.cpp", "platform/stm32/src/*.cpp", "platform/stm32/src/*.c")
         add_includedirs("app/inc", "platform/stm32/include")
         component_headers()
         add_cxxflags("-fno-exceptions", "-fno-rtti", "-fno-threadsafe-statics", {force = true})

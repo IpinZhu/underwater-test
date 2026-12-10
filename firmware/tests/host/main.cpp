@@ -1,5 +1,4 @@
 #include "fakes.hpp"
-#include "uw/bmi088.hpp"
 #include "uw/ms5837.hpp"
 #include "uw/recording.hpp"
 #include "uw/w25q256.hpp"
@@ -109,23 +108,6 @@ void test_flash() {
     CHECK(flash.program(0, data.data(), 1) == uw::Status::busy);
     pass("Flash four-byte opcodes/address, page/capacity boundaries, busy");
 }
-void test_bmi_protocol() {
-    FakeClock clock;
-    FakeSpi acc, gyro;
-    gyro.id = 0x0f;
-    uw::Bmi088 imu(acc, gyro, clock);
-    CHECK(uw::good(imu.initialize()));
-    uw::Vec3i v{};
-    CHECK(uw::good(imu.acceleration(v)));
-    CHECK(acc.transactions.back().size() == 8);
-    CHECK(uw::good(imu.angular_velocity(v)));
-    CHECK(gyro.transactions.back().size() == 7);
-    acc.id = 0;
-    CHECK(imu.initialize() == uw::Status::wrong_device);
-    acc.fail = true;
-    CHECK(imu.acceleration(v) == uw::Status::io);
-    pass("BMI088 separate CS protocol, acceleration dummy byte, bad-ID/I/O paths");
-}
 void test_pages() {
     uw::Page p;
     p.initialize(1, 10, 2);
@@ -233,7 +215,6 @@ int main() {
     test_core();
     test_pressure();
     test_flash();
-    test_bmi_protocol();
     test_pages();
     test_recorder();
     test_powerloss();
