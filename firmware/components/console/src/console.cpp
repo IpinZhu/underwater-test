@@ -102,6 +102,10 @@ Command parse_command(const char *line) {
     }
     return {};
 }
+void LineReader::discard_line() {
+    discard_ = true;
+    size_ = 0;
+}
 bool LineReader::feed(char c) {
     if (c == '\r' || c == '\n') {
         if (discard_) {
@@ -125,8 +129,7 @@ bool LineReader::feed(char c) {
     if (c < 32 || c > 126)
         return false;
     if (size_ + 1 >= text_.size()) {
-        discard_ = true;
-        size_ = 0;
+        discard_line();
         return false;
     }
     text_[size_++] = c;

@@ -59,7 +59,8 @@ private:
 };
 class Serial {
 public:
-    bool read_char(char &c);
+    enum class ReadResult { empty, byte, gap };
+    ReadResult read_char(char &c);
     bool write(const std::uint8_t *data, std::size_t n);
     bool write(const char *s) { return write(reinterpret_cast<const std::uint8_t *>(s), std::strlen(s)); }
     void poll();

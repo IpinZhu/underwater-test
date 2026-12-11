@@ -453,10 +453,16 @@ void Application::run() {
         start();
     while (true) {
         serial_.poll();
-        char c{};
-        for (unsigned i = 0; i < 16 && serial_.read_char(c); ++i)
-            if (lines_.feed(c))
+        for (unsigned i = 0; i < 16; ++i) {
+            char c{};
+            const auto result = serial_.read_char(c);
+            if (result == board::Serial::ReadResult::empty)
+                break;
+            if (result == board::Serial::ReadResult::gap)
+                lines_.discard_line();
+            else if (lines_.feed(c))
                 command(parse_command(lines_.line()));
+        }
         sample(clock_.micros());
         background();
     }

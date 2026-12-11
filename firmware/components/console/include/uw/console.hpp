@@ -23,8 +23,9 @@ struct Command {
 Command parse_command(const char *line);
 class LineReader {
 public:
-    // Overlong lines are discarded entirely, never parsed as a truncated command.
     bool feed(char c);
+    // A truncated line must never be parsed as a command.
+    void discard_line();
     const char *line() const { return text_.data(); }
 
 private:

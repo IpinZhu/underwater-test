@@ -205,7 +205,23 @@ void test_console() {
     for (auto c : {'s', 't', 'o', 'p'})
         CHECK(!lines.feed(c));
     CHECK(lines.feed('\n') && std::strcmp(lines.line(), "stop") == 0);
-    pass("Command validation, numeric overflow, overlong-line rejection");
+    for (auto delimiter : {'\r', '\n'}) {
+        CHECK(!lines.feed('s'));
+        lines.discard_line();
+        // Missing bytes must not turn a line into either "stop" or a valid suffix.
+        for (auto c : {'t', 'o', 'p'})
+            CHECK(!lines.feed(c));
+        CHECK(!lines.feed(delimiter));
+        lines.discard_line();
+        for (auto c : {'s', 't', 'a', 'r', 't'})
+            CHECK(!lines.feed(c));
+        CHECK(!lines.feed(delimiter));
+        CHECK(!lines.feed('\n'));
+        for (auto c : {'s', 't', 'a', 't', 'u', 's'})
+            CHECK(!lines.feed(c));
+        CHECK(lines.feed('\n') && uw::parse_command(lines.line()).type == uw::CommandType::status);
+    }
+    pass("Command validation, numeric overflow, and truncated-line rejection");
 }
 } // namespace
 unsigned extra_sensor_tests();

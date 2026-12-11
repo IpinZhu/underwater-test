@@ -14,8 +14,16 @@
 namespace {
 volatile std::uint32_t imu_time{}, imu_count{};
 bool rtc_ready{};
+uw::Ring<char, 256> rx_ring{};
+std::uint8_t rx_byte{};
+bool rx_gap{};
+volatile std::uint32_t rx_uart_errors{}, rx_buffer_overruns{}; // Inspect in the debugger.
 std::array<std::uint8_t, 2048> tx_ring{};
 volatile std::uint32_t tx_head{}, tx_tail{}, tx_inflight{};
+void mark_rx_gap() {
+    rx_ring.clear();
+    rx_gap = true;
+}
 uw::Status status(HAL_StatusTypeDef s) {
     return s == HAL_OK        ? uw::Status::ok
            : s == HAL_TIMEOUT ? uw::Status::timeout
@@ -66,6 +74,8 @@ void initialize() {
     HAL_NVIC_EnableIRQ(EXTI0_IRQn);
     HAL_NVIC_DisableIRQ(EXTI1_IRQn);
     HAL_NVIC_SetPriority(USART1_IRQn, 3, 0);
+    if (HAL_UART_Receive_IT(&huart1, &rx_byte, 1) != HAL_OK)
+        Error_Handler();
     HAL_NVIC_EnableIRQ(USART1_IRQn);
 }
 std::uint32_t StmClock::micros() const { return TIM2->CNT; }
@@ -152,14 +162,18 @@ Status StmI2c::read_register(std::uint8_t reg, std::uint8_t *d, std::size_t n) {
         return Status::invalid;
     return status(HAL_I2C_Mem_Read(&hi2c1, address_, reg, I2C_MEMADD_SIZE_8BIT, d, n, 5));
 }
-bool Serial::read_char(char &c) {
-    std::uint8_t v{};
-    if (__HAL_UART_GET_FLAG(&huart1, UART_FLAG_ORE))
-        __HAL_UART_CLEAR_OREFLAG(&huart1);
-    if (HAL_UART_Receive(&huart1, &v, 1, 0) != HAL_OK)
-        return false;
-    c = static_cast<char>(v);
-    return true;
+Serial::ReadResult Serial::read_char(char &c) {
+    const auto mask = __get_PRIMASK();
+    __disable_irq();
+    auto result = ReadResult::empty;
+    if (rx_gap) {
+        rx_gap = false;
+        result = ReadResult::gap;
+    } else if (rx_ring.pop(c)) {
+        result = ReadResult::byte;
+    }
+    __set_PRIMASK(mask);
+    return result;
 }
 std::size_t Serial::available() const { return tx_ring.size() - 1 - (tx_head - tx_tail); }
 bool Serial::write(const std::uint8_t *d, std::size_t n) {
@@ -202,9 +216,24 @@ extern "C" void HAL_UART_TxCpltCallback(UART_HandleTypeDef *uart) {
         tx_inflight = 0;
     }
 }
+extern "C" void HAL_UART_RxCpltCallback(UART_HandleTypeDef *uart) {
+    // HAL may complete a byte before reporting its error. Leave rearming to the error callback then.
+    if (uart != &huart1 || uart->ErrorCode != HAL_UART_ERROR_NONE)
+        return;
+    if (!rx_ring.push(static_cast<char>(rx_byte))) {
+        rx_buffer_overruns = rx_buffer_overruns + 1;
+        mark_rx_gap();
+    }
+    HAL_UART_Receive_IT(uart, &rx_byte, 1);
+}
 extern "C" void HAL_UART_ErrorCallback(UART_HandleTypeDef *uart) {
-    if (uart == &huart1)
-        tx_inflight = 0; // Retry queued bytes; RX polling clears overrun.
+    if (uart != &huart1)
+        return;
+    rx_uart_errors = rx_uart_errors + 1;
+    mark_rx_gap();
+    // An overrun aborts RX, but some errors leave the original receive armed.
+    if (uart->RxState == HAL_UART_STATE_READY)
+        HAL_UART_Receive_IT(uart, &rx_byte, 1);
 }
 // Embedded application uses static allocation only. Delete is needed by virtual destructors.
 void operator delete(void *) noexcept {}
