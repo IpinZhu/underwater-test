@@ -540,3 +540,32 @@ fn analysis_packet_does_not_guess_unknown_imu_units() {
     assert_eq!(header["counts"], serde_json::json!([0, 0, 1]));
     assert_eq!(header["unknownUnits"], 2);
 }
+
+#[test]
+fn depth_series_preserves_full_valid_pressure_points_and_filters_invalid_records() {
+    let mut bytes = metadata(1, 16, 2000).to_vec();
+    let mut overflow_pressure = pressure_record(2_280_000, 7_680_000);
+    overflow_pressure[2..6].copy_from_slice(&700_000_000u32.to_le_bytes());
+    let mut p2 = pressure_record(2_310_000, 7_680_000);
+    p2[2..6].copy_from_slice(&500_000u32.to_le_bytes());
+    let invalid_zero = pressure_record(0, 7_680_000);
+    let records = [
+        p2,
+        pressure_record(2_280_000, 7_680_000),
+        overflow_pressure,
+        invalid_zero,
+    ]
+    .concat();
+    bytes.extend(make_page(1, 1, 1, &records, 4));
+    let series = depth_series(&bytes, 997.0, 1).unwrap();
+    assert_eq!(series.session, 1);
+    assert_eq!(series.surface_pa, Some(101325));
+    assert_eq!(series.invalid_time, 1);
+    assert_eq!(series.invalid_pressure, 1);
+    assert_eq!(series.points.len(), 2);
+    assert!(series.points[0].time < series.points[1].time);
+    assert!(series.points[1].depth_m > series.points[0].depth_m);
+
+    let denser = depth_series(&bytes, 1025.0, 1).unwrap();
+    assert!(denser.points[1].depth_m.abs() < series.points[1].depth_m.abs());
+}

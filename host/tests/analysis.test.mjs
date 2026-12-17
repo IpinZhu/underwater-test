@@ -5,6 +5,7 @@ import { decodePacket, demoPacket, encodePacket } from '../src/analysis/packet.t
 import { analyze, analysisCsv, estimateGyroBias, filterStream, validateMap } from '../src/analysis/engine.ts';
 import { fitMagnetometer, correctMag, validateCalibration } from '../src/analysis/calibration.ts';
 import { DEG, compass, euler, inverseRotate, mv, norm, qEuler, wrap } from '../src/analysis/math.ts';
+import { LiveAttitudeTracker, bodyToNed, demoDepthSeries, nwuToNed, sampleDepthAtTime, samplePoseAtTime } from '../src/analysis/descent.ts';
 
 const opts=(extra={})=>({...structuredClone(DEFAULT_OPTIONS),axesConfirmed:true,allowUncalibrated:true,filter:'none',from:0,to:3,...extra});
 function stream(samples){return {t:Float64Array.from(samples.map(s=>s[0])),v:Float64Array.from(samples.flatMap(s=>s.slice(1,4))),flags:new Uint8Array(samples.length)};}
@@ -121,4 +122,48 @@ test('CSV exports every selected output point, flags, quaternion, and optional U
   assert(csv.includes('delta_yaw_deg'));assert(csv.includes('qw,qx,qy,qz'));
   assert.equal(csv.split('\r\n')[1].split(',')[1],'');
   d.meta.utcStartMs=1793059200000;r=analyze(d,opts(),null);csv=analysisCsv(r);assert(csv.split('\r\n')[1].split(',')[2].endsWith('Z'));
+});
+test('NWU to NED mapping keeps +Z pointing downward for underwater depth',()=>{
+  assert.deepEqual(nwuToNed([1,2,3]),[1,-2,-3]);
+  const top=bodyToNed([1,0,0,0],[0,0,1]),bottom=bodyToNed([1,0,0,0],[0,0,-1]),front=bodyToNed([1,0,0,0],[1,0,0]);
+  assert.deepEqual(top,[0,0,-1]);
+  assert.deepEqual(bottom,[0,0,1]);
+  assert.deepEqual(front,[1,0,0]);
+  // +90 deg yaw in NWU (North -> West) maps body +X to -Y in NED (West = -East).
+  const yawed=bodyToNed(qEuler(0,0,Math.PI/2),[1,0,0]);
+  near(yawed[0],0,1e-9);near(yawed[1],-1,1e-9);near(yawed[2],0,1e-9);
+});
+test('offline descent replay interpolates quaternion and depth without blending across segment gaps',()=>{
+  const d=input({roll:15*DEG,pitch:-10*DEG,yawRate:30});
+  const r=analyze(d,opts({outputHz:10}),null);
+  const depth={session:7,density:997,surfacePa:101325,invalidTime:0,invalidPressure:0,points:[{time:0,depthM:0,pressurePa:101325,temperatureC:21},{time:3,depthM:4.5,pressurePa:145324,temperatureC:20.4}]};
+  const mid=samplePoseAtTime(r,depth,1.5);
+  assert(mid);
+  near(mid.depthM,2.25,1e-4);
+  near(mid.rollDeg,15,0.05);
+  near(mid.pitchDeg,-10,0.05);
+  angularNear(mid.yawDeg,45,0.2);
+  // Large depth gap returns null instead of stale interpolation.
+  const sparse={...depth,points:[{time:0,depthM:0,pressurePa:101325,temperatureC:21},{time:20,depthM:4,pressurePa:140000,temperatureC:20}]};
+  assert.equal(sampleDepthAtTime(sparse,10).depthM,null);
+  const demo=demoDepthSeries();
+  assert(demo.points.at(-1).depthM>4);
+});
+test('live attitude tracker fuses sensors snapshots and computes downward depth',()=>{
+  const tracker=new LiveAttitudeTracker();
+  const qTrue=qEuler(18*DEG,-22*DEG,35*DEG);
+  const acc=inverseRotate(qTrue,[0,0,1]),magU=inverseRotate(qTrue,[24,0,-38]);
+  const snap={
+    initImu:0,initMag:0,initPressure:0,initFlash:0,readAcc:0,readGyro:0,readMag:0,
+    accRaw:[0,0,0],gyroRaw:[0,0,0],magRaw:[0,0,0],
+    accG:acc,gyroDps:[0,0,0],magUt:[-magU[0],magU[1],magU[2]],
+    magFresh:true,pressurePa:Math.round(101325+3.2*997*9.80665),temperatureC:20.5,surfacePa:101325,simulated:false,
+  };
+  const pose=tracker.update(snap,1000,{imuMap:[1,2,3],magMap:[-1,2,3],calibration:null,gyroBias:[0,0,0],density:997,useMagnetometer:true});
+  near(pose.depthM,3.2,0.01);
+  near(pose.rollDeg,18,0.05);
+  near(pose.pitchDeg,-22,0.05);
+  angularNear(pose.yawDeg,35,0.1);
+  assert.equal(pose.accUsed,true);
+  assert.equal(pose.magUsed,true);
 });
