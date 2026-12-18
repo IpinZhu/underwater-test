@@ -18,11 +18,11 @@ extern I2C_HandleTypeDef hi2c1;
 extern UART_HandleTypeDef huart1;
 extern ADC_HandleTypeDef hadc1;
 extern RTC_HandleTypeDef hrtc;
-void uw_generated_initialize(void);
+void uw_generated_initialize(uint32_t uart_baud);
 int uw_generated_rtc_initialize(void);
 }
 namespace uw::board {
-void initialize();
+void initialize(std::uint32_t uart_baud);
 struct ImuEdge {
     std::uint32_t time, count;
 };

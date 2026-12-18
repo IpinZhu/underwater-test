@@ -189,7 +189,7 @@ MS5837在空闲时也运行转换，start目前不重置该转换状态。若首
 
 ## 操作与数据导出
 
-串口命令以换行结束：help、info、time、time set Unix毫秒、status、sensors、zero、start、stop、config、config set 秒数 自动开始 水面压力Pa、config save、dump 地址 长度、erase YES、flash_test YES。
+串口命令以换行结束：help、info、time、time set Unix毫秒、status、sessions、sensors、zero、start、stop、config、config set 秒数 自动开始 水面压力Pa、config save、dump 地址 长度、clear YES、erase YES、flash_test YES。
 
 `time` 返回 `UWTIME 1 valid=0 utc_ms=0` 或 `valid=1 utc_ms=<Unix毫秒>`；`time set <Unix毫秒>` 在空闲时用当前上位机UTC校时并回读确认（有效范围2020年至2099年底）。设备上电不会自动联网校时，也不在未确认RTC备份供电的情况下继承旧日期；因此上电自动开始的会话可能没有有效UTC。LSI漂移及串口往返延迟仍需实机测量，时间显示不能作为高精度同步依据。
 
@@ -207,7 +207,7 @@ python tools/dump_serial.py COM5 experiment.bin
 python tools/decode_log.py experiment.bin experiment.csv --density 997
 ```
 
-pyserial仅用于串口工具。CSV工具校验CRC，输出原始值及换算单位，保留bin文件；末尾`utc_ms`/`utc_iso`仅对已校时且时间有效的会话生成。115200波特率导出约20MB约需30分钟。
+pyserial仅用于串口工具。CSV工具校验CRC，输出原始值及换算单位，保留bin文件；末尾`utc_ms`/`utc_iso`仅对已校时且时间有效的会话生成。115200波特率导出约20MB约需30分钟。`sessions` 列出已索引实验组（最多64组）；`clear YES` 自顶向下仅擦除已用日志区并保留最后4KiB已保存配置。
 
 霍尔直接切电，软件无法延缓关机，未提交的页和RAM缓存可能丢失。恢复通过页头、长度、CRC和尾标记识别完整页，脏页剩余扇区不再使用。擦除中断电后，应备份可用数据再完整擦除。外部串口TX在板子关机时可能反向供电，应断开或隔离。
 

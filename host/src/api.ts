@@ -8,7 +8,13 @@ export interface DeviceStatus {
 }
 export interface Endpoint { id: string; name: string; kind: string }
 export interface TimeStatus { valid: boolean; utcMs: number | null }
-export interface Connection { parameters: Parameters; status: DeviceStatus; timeStatus: TimeStatus; simulated: boolean }
+export interface DeviceSession {
+  id: number; start: number; end: number; records: number; complete: boolean; utcMs: number | null;
+}
+export interface SessionList { sessions: DeviceSession[]; truncated: boolean }
+export interface Connection {
+  parameters: Parameters; status: DeviceStatus; timeStatus: TimeStatus; sessions: SessionList; simulated: boolean;
+}
 export interface ControlResult { message: string; status: DeviceStatus; parameters: Parameters }
 export interface Point { time: number; value: number }
 export interface Series { key: string; label: string; unit: string; points: Point[] }
@@ -32,10 +38,16 @@ const defaults = (): Parameters => ({ durationS: 600, autostart: false, surfaceP
 let params = defaults();
 let connected = false;
 let downloaded = false;
+let downloadedSessions: number[] = [1, 2];
 let downloadGeneration = 0;
 let startedAt: number | null = null;
 let stoppingUntil = 0;
 let timeAnchor: { utcMs: number; at: number } | null = null;
+const defaultSimSessions = (): DeviceSession[] => [
+  { id: 1, start: 0, end: 256 * 390, records: 4922, complete: true, utcMs: null },
+  { id: 2, start: 256 * 390, end: 256 * 780, records: 4922, complete: true, utcMs: null },
+];
+let simSessions: DeviceSession[] = defaultSimSessions();
 let status: DeviceStatus = {
   state: 'idle', session: 2, end: 256 * 780, committed: 0, queued: 0,
   dropped: 0, fifoLoss: 0, ioErrors: 0, supplyMv: 3910, error: 0,
@@ -110,9 +122,20 @@ function simulatedRows(density: number, session: number | null): LogRow[] {
 function simulatedUtcStart(session: number | null): number | null {
   return (session ?? 2) === 2 && timeAnchor !== null ? timeAnchor.utcMs : null;
 }
+function simulatedSessionList(): SessionList {
+  return {
+    sessions: simSessions.map(item => ({
+      ...item,
+      utcMs: item.id === 2 && timeAnchor !== null ? timeAnchor.utcMs : item.utcMs,
+    })),
+    truncated: false,
+  };
+}
 function simulatedView(density: number, session: number | null): LogView {
   if (!downloaded) throw new Error('请先读取模拟日志');
-  const selected = session ?? 2;
+  const available = downloadedSessions.length ? downloadedSessions : [1, 2];
+  const selected = session ?? (available.includes(2) ? 2 : available[0]);
+  if (!available.includes(selected)) throw new Error(`已下载日志中不存在会话 ${selected}`);
   const rows = simulatedRows(density, selected);
   const utcStartMs = simulatedUtcStart(selected);
   if (utcStartMs !== null) for (const row of rows) row.utcMs = utcStartMs + Math.round(row.timeUs / 1000);
@@ -132,7 +155,7 @@ function simulatedView(density: number, session: number | null): LogView {
   }
   const warnings = ['模拟数据，仅用于验证操作流程；不是设备实测记录。', '时间为相对会话起点的估计时间；UTC 仅在手动校时后对模拟会话 2 演示，不代表真实 RTC。'];
   if (utcStartMs === null && selected === 2) warnings.push('模拟会话 2 尚未校时，因此没有 UTC 锚点。');
-  return { selectedSession: selected, sessions: [1, 2], recordCount: rows.length, utcStartMs, validPages: 780, rejectedPages: 0,
+  return { selectedSession: selected, sessions: [...available], recordCount: rows.length, utcStartMs, validPages: available.length * 390, rejectedPages: 0,
     warnings, series, preview: rows.slice(0, 150) };
 }
 function validateView(density: number, session: number | null) {
@@ -149,7 +172,10 @@ export const api = {
     if (desktop) return invoke('connect_device', { port, simulated });
     if (!simulated) throw new Error('浏览器模式无法连接真实串口，请启动桌面应用');
     connected = true; timeAnchor = null;
-    return { parameters: { ...params }, status: simulatedStatus(), timeStatus: { valid: false, utcMs: null }, simulated: true };
+    return {
+      parameters: { ...params }, status: simulatedStatus(), timeStatus: { valid: false, utcMs: null },
+      sessions: simulatedSessionList(), simulated: true,
+    };
   },
   async disconnect() {
     if (desktop) return invoke<void>('disconnect');
@@ -158,6 +184,10 @@ export const api = {
   async status(): Promise<DeviceStatus> {
     if (desktop) return invoke('device_status');
     requireConnection(); return simulatedStatus();
+  },
+  async sessions(): Promise<SessionList> {
+    if (desktop) return invoke('list_sessions');
+    assertIdle(); return simulatedSessionList();
   },
   async timeStatus(): Promise<TimeStatus> {
     if (desktop) return invoke('time_status');
@@ -199,18 +229,41 @@ export const api = {
     }
     return { message: action === 'stop' ? '已请求停止；请刷新状态，等待 idle 后再断电。' : action === 'start' ? '模拟记录已开始。' : '模拟水面压力已归零（未保存）。', status: simulatedStatus(), parameters: { ...params } };
   },
-  async download(onProgress: (progress: Progress) => void): Promise<LogView> {
+  async download(onProgress: (progress: Progress) => void, sessionIds: number[] | null = null): Promise<LogView> {
     if (desktop) {
       const channel = new Channel<Progress>(); channel.onmessage = onProgress;
-      return invoke('download_log', { onProgress: channel });
+      return invoke('download_log', { sessionIds: sessionIds && sessionIds.length ? sessionIds : null, onProgress: channel });
     }
     assertIdle(); const generation = ++downloadGeneration;
-    for (let received = 0; received <= 100; received += 10) {
+    const chosen = sessionIds && sessionIds.length
+      ? simSessions.filter(item => sessionIds.includes(item.id))
+      : simSessions;
+    if (!chosen.length) throw new Error('设备尚无已提交的日志数据');
+    const total = chosen.reduce((sum, item) => sum + (item.end - item.start), 0);
+    for (let step = 0; step <= 10; step++) {
       if (generation !== downloadGeneration) throw new Error('下载已取消，模拟链路已关闭');
-      onProgress({ received: received * 2048, total: 204800 });
+      onProgress({ received: Math.round(total * step / 10), total });
       await new Promise(resolve => setTimeout(resolve, 65));
     }
-    downloaded = true; return simulatedView(997, null);
+    downloaded = true;
+    downloadedSessions = chosen.map(item => item.id);
+    return simulatedView(997, null);
+  },
+  async clearLogs(onProgress: (progress: Progress) => void): Promise<DeviceStatus> {
+    if (desktop) {
+      const channel = new Channel<Progress>(); channel.onmessage = onProgress;
+      return invoke('clear_device_logs', { onProgress: channel });
+    }
+    assertIdle();
+    const total = status.end;
+    for (let step = 0; step <= 4; step++) {
+      onProgress({ received: Math.round(total * step / 4), total });
+      await new Promise(resolve => setTimeout(resolve, 45));
+    }
+    simSessions = [];
+    status.end = 0; status.session = 0; status.committed = 0; status.queued = 0;
+    status.dropped = 0; status.fifoLoss = 0; status.ioErrors = 0; status.error = 0;
+    return simulatedStatus();
   },
   async cancel() {
     if (desktop) return invoke<void>('cancel_download');

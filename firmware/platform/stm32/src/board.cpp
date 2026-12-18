@@ -60,8 +60,8 @@ extern "C" void uw_board_gpio_init(void) {
     HAL_GPIO_Init(GPIOB, &gpio);
 }
 namespace uw::board {
-void initialize() {
-    uw_generated_initialize();
+void initialize(std::uint32_t uart_baud) {
+    uw_generated_initialize(uart_baud);
     rtc_ready = uw_generated_rtc_initialize() != 0;
     __HAL_RCC_TIM2_CLK_ENABLE();
     TIM2->CR1 = 0;
@@ -193,8 +193,8 @@ void Serial::poll() {
     auto n = tx_head - tx_tail;
     if (n > tx_ring.size() - start)
         n = tx_ring.size() - start;
-    if (n > 64)
-        n = 64;
+    if (n > 512)
+        n = 512;
     tx_inflight = n;
     __DMB();
     if (HAL_UART_Transmit_IT(&huart1, tx_ring.data() + start, static_cast<std::uint16_t>(n)) != HAL_OK)

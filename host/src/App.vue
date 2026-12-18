@@ -5,13 +5,14 @@ import SignalChart from './SignalChart.vue';
 import HelpTip from './HelpTip.vue';
 import AnalysisPanel from './AnalysisPanel.vue';
 import { createStatusPoller } from './status-poller';
-import { api, desktop, downloadText, LOG_CAPACITY_BYTES, MAX_LOG_BYTES, validate, type DeviceStatus, type Endpoint, type LogView, type Parameters, type Progress, type Series, type TimeStatus } from './api';
+import { api, desktop, downloadText, LOG_CAPACITY_BYTES, MAX_LOG_BYTES, validate, type DeviceSession, type DeviceStatus, type Endpoint, type LogView, type Parameters, type Progress, type Series, type SessionList, type TimeStatus } from './api';
 import { useRunLog } from './useRunLog';
 
 const tab = ref<'data' | 'parameters' | 'analysis'>('data');
 const dark = ref(false), connected = ref(false), simulated = ref(true), connectionSimulated = ref(true);
 const port = ref(''), endpoints = ref<Endpoint[]>([]), busy = ref(''), cancelling = ref(false);
 const status = ref<DeviceStatus>(), timeStatus = ref<TimeStatus>(), view = ref<LogView>(), progress = ref<Progress>({ received: 0, total: 0 });
+const deviceSessions = ref<DeviceSession[]>([]), sessionsTruncated = ref(false), selectedDownloadIds = ref<number[]>([]), showClearConfirm = ref(false);
 const deviceParams = ref<Parameters>();
 const datasetVersion = ref(0);
 const draft = reactive<Parameters>({ durationS: 600, autostart: false, surfacePa: 101325, persisted: false });
@@ -20,19 +21,40 @@ const { logs, log, logPath, storageError, openLogFolder } = useRunLog();
 const notice = ref(''), noticeError = ref(false), showHelp = ref(false);
 const lastStatusAt = ref(0);
 let disposed = false;
+function clearConnectionState() {
+  connected.value = false; status.value = undefined; timeStatus.value = undefined; deviceParams.value = undefined;
+  deviceSessions.value = []; sessionsTruncated.value = false; selectedDownloadIds.value = []; showClearConfirm.value = false;
+}
+function applyDeviceSessions(list: SessionList, preserveSelection = false) {
+  deviceSessions.value = list.sessions;
+  sessionsTruncated.value = list.truncated;
+  const allIds = list.sessions.map(item => item.id);
+  if (preserveSelection) {
+    const kept = selectedDownloadIds.value.filter(id => allIds.includes(id));
+    selectedDownloadIds.value = kept.length ? kept : allIds;
+  } else {
+    selectedDownloadIds.value = allIds;
+  }
+}
 const statusPoller = createStatusPoller({
   ready: () => connected.value && !busy.value && !disposed,
   async refresh() {
+    const prevEnd = status.value?.end, prevState = status.value?.state;
     const nextStatus = await api.status();
     const nextTime = await api.timeStatus();
+    let nextSessions: SessionList | null = null;
+    if (nextStatus.state === 'idle' && (nextStatus.end !== prevEnd || prevState !== 'idle')) {
+      nextSessions = await api.sessions();
+    }
     if (disposed || !connected.value) return;
     status.value = nextStatus; timeStatus.value = nextTime; lastStatusAt.value = Date.now();
+    if (nextSessions) applyDeviceSessions(nextSessions, nextStatus.end === prevEnd);
   },
   async onError(error) {
     if (disposed) return;
     await api.disconnect().catch(() => {});
     if (disposed) return;
-    connected.value = false; status.value = undefined; timeStatus.value = undefined; deviceParams.value = undefined;
+    clearConnectionState();
     notify(`自动刷新失败，通信已断开，请重新连接。${String(error)}`, true);
   },
 });
@@ -46,6 +68,11 @@ const dirty = computed(() => !!deviceParams.value && (draft.durationS !== device
 const idle = computed(() => connected.value && status.value?.state === 'idle');
 const free = computed(() => !busy.value);
 const progressPercent = computed(() => progress.value.total ? Math.min(100, progress.value.received / progress.value.total * 100) : 0);
+const allSessionsSelected = computed(() => deviceSessions.value.length > 0 && selectedDownloadIds.value.length === deviceSessions.value.length);
+const selectedDownloadBytes = computed(() => deviceSessions.value.filter(item => selectedDownloadIds.value.includes(item.id)).reduce((sum, item) => sum + (item.end - item.start), 0));
+const canDownload = computed(() => idle.value && free.value && (status.value?.end ?? 0) > 0 && (deviceSessions.value.length === 0 || selectedDownloadIds.value.length > 0));
+const canClearDevice = computed(() => idle.value && free.value && (status.value?.end ?? 0) > 0);
+const downloadButtonLabel = computed(() => deviceSessions.value.length > 0 && !allSessionsSelected.value && selectedDownloadIds.value.length > 0 ? `下载所选（${selectedDownloadIds.value.length} 组）` : '读取设备日志');
 const flashUsage = computed(() => connected.value && status.value ? {
   used: status.value.end,
   remaining: LOG_CAPACITY_BYTES - status.value.end,
@@ -72,11 +99,11 @@ async function task(label: string, action: () => Promise<void>) {
   try { await statusPoller.waitUntilIdle(); await action(); }
   catch (error) {
     let message = String(error);
-    if (connected.value && ['读取状态', '读取配置', '应用配置', '保存配置', '开始记录', '请求停止', '水面归零', '读取设备时间', '校准 UTC'].includes(label)) {
+    if (connected.value && ['读取状态', '刷新会话列表', '读取配置', '应用配置', '保存配置', '开始记录', '请求停止', '水面归零', '读取设备时间', '校准 UTC', '清空设备数据'].includes(label)) {
       try { status.value = await api.status(); }
       catch {
         await api.disconnect().catch(() => {});
-        connected.value = false; status.value = undefined; timeStatus.value = undefined; deviceParams.value = undefined;
+        clearConnectionState();
         message += '；通信会话已关闭，请重新连接。';
       }
     }
@@ -94,11 +121,11 @@ async function connect() {
   const disconnecting = connected.value;
   await task(connected.value ? '断开连接' : '连接与握手', async () => {
     if (disconnecting) {
-      await api.disconnect(); connected.value = false; status.value = undefined; timeStatus.value = undefined; deviceParams.value = undefined;
+      await api.disconnect(); clearConnectionState();
       notify('已断开设备；已读取的日志仍保留在工作台。');
     } else {
       const result = await api.connect(port.value.trim(), simulated.value);
-      setParameters(result.parameters, true); status.value = result.status; timeStatus.value = result.timeStatus; connectionSimulated.value = result.simulated; lastStatusAt.value = Date.now(); connected.value = true;
+      setParameters(result.parameters, true); status.value = result.status; timeStatus.value = result.timeStatus; applyDeviceSessions(result.sessions); connectionSimulated.value = result.simulated; lastStatusAt.value = Date.now(); connected.value = true;
       notify(result.simulated ? '模拟器已连接；所有设备操作与数据均为演示。' : '设备握手成功，已读取当前状态与参数。');
     }
   });
@@ -109,8 +136,22 @@ async function scan() {
 async function refresh() {
   await task('读取状态', async () => {
     status.value = await api.status(); timeStatus.value = await api.timeStatus(); lastStatusAt.value = Date.now();
+    if (status.value.state === 'idle') applyDeviceSessions(await api.sessions(), true);
     notify(status.value.state === 'idle' ? '设备已空闲。若刚执行停止，记录已排空；仍请确认错误计数。' : '状态已更新；记录或排空期间不要断电。');
   });
+}
+async function refreshSessions() {
+  await task('刷新会话列表', async () => {
+    const list = await api.sessions();
+    applyDeviceSessions(list, true);
+    notify(list.sessions.length ? `已刷新设备数据列表，共 ${list.sessions.length} 组。` : '设备中暂无已索引的实验数据。');
+  });
+}
+function toggleAllSessions() {
+  selectedDownloadIds.value = allSessionsSelected.value ? [] : deviceSessions.value.map(item => item.id);
+}
+function selectOnlySession(id: number) {
+  selectedDownloadIds.value = [id];
 }
 async function refreshTime() {
   await task('读取设备时间', async () => {
@@ -168,23 +209,37 @@ function acceptView(result: LogView, resetRange = true) {
 }
 async function readLog() {
   await task('下载日志', async () => {
-    progress.value = { received: 0, total: status.value?.end ?? 0 }; cancelling.value = false;
+    const selective = deviceSessions.value.length > 0 && !allSessionsSelected.value;
+    const targetIds = selective ? [...selectedDownloadIds.value].sort((a, b) => a - b) : null;
+    progress.value = { received: 0, total: selective ? selectedDownloadBytes.value : (status.value?.end ?? 0) }; cancelling.value = false;
     try {
-      const result = await api.download(value => { progress.value = value; });
+      const result = await api.download(value => { progress.value = value; }, targetIds);
       if (cancelling.value) throw new Error('下载已取消');
       session.value = result.selectedSession; density.value = appliedDensity.value = 997;
-      datasetSimulated.value = connectionSimulated.value; source.value = connectionSimulated.value ? '模拟实验日志' : `串口 ${port.value.trim()} · 原始日志`;
-      datasetVersion.value++; acceptView(result); notify(`日志读取完成，${result.recordCount.toLocaleString()} 条有效记录；请保存原始文件。`);
+      datasetSimulated.value = connectionSimulated.value;
+      const scope = targetIds ? `会话 ${targetIds.join(', ')}` : '全部原始日志';
+      source.value = connectionSimulated.value ? `模拟实验日志 · ${scope}` : `串口 ${port.value.trim()} · ${scope}`;
+      datasetVersion.value++; acceptView(result); notify(`日志读取完成（${scope}），${result.recordCount.toLocaleString()} 条有效记录；请保存原始文件。`);
     } catch (error) {
       await api.disconnect().catch(() => {});
-      connected.value = false; status.value = undefined; timeStatus.value = undefined; deviceParams.value = undefined;
+      clearConnectionState();
       throw new Error(`${String(error)}；下载链路已关闭，请等待一秒后重新连接。已加载的数据未改变。`);
     } finally { cancelling.value = false; }
   });
 }
+async function clearDeviceLogs() {
+  showClearConfirm.value = false;
+  await task('清空设备数据', async () => {
+    progress.value = { received: 0, total: status.value?.end ?? 0 };
+    const nextStatus = await api.clearLogs(value => { progress.value = value; });
+    status.value = nextStatus; lastStatusAt.value = Date.now();
+    applyDeviceSessions({ sessions: [], truncated: false });
+    notify(connectionSimulated.value ? '模拟设备实验数据已清空（已保留保存的配置）；工作台当前已打开的数据未受影响。' : '设备 Flash 实验数据已清空（已保留保存的配置）；工作台当前已打开的数据未受影响。');
+  });
+}
 async function cancelDownload() {
   cancelling.value = true;
-  try { await api.cancel(); connected.value = false; status.value = undefined; timeStatus.value = undefined; deviceParams.value = undefined; log('已取消下载并关闭链路；请等待一秒后重新连接。', 'warning'); }
+  try { await api.cancel(); clearConnectionState(); log('已取消下载并关闭链路；请等待一秒后重新连接。', 'warning'); }
   catch (error) { notify(String(error), true); cancelling.value = false; }
 }
 async function openLog(event: Event) {
@@ -238,8 +293,34 @@ onUnmounted(() => { disposed = true; statusPoller.stop(); void api.disconnect().
         <div v-if="notice" class="notice" :class="{error:noticeError}" role="status"><AlertTriangle v-if="noticeError" :size="18"/><CheckCircle2 v-else :size="18"/><span>{{notice}}</span><button aria-label="关闭提示" @click="notice=''"><X :size="16"/></button></div>
         <div class="device-strip"><div class="device-icon"><Cpu :size="23"/></div><div><strong>{{connected?(connectionSimulated?'ZJC 模拟记录仪':'ZJC 水下记录仪'):'设备尚未连接'}}</strong><span>{{connected?(connectionSimulated?'演示环境 · 不发送硬件命令':port+' · USART1 / 115200 8N1'):'可连接设备读取日志，也可离线打开已有文件'}}</span></div><span class="connection-pill" :class="{online:connected}"><span class="tiny-dot"></span>{{stateLabel}}</span></div>
         <template v-if="tab==='data'">
-          <section class="card data-actions"><div class="section-title"><HardDrive :size="19"/><strong>实验日志</strong><span v-if="view" class="subtle-tag">{{datasetSimulated?'SIMULATED':'UWPG'}}</span></div><p class="description">{{source || '尚未加载日志。设备空闲时可读取 Flash 中全部记录，或打开本地 .bin 文件。'}}</p><div class="button-row"><button class="soft-button" :disabled="!idle||!free" @click="readLog"><Download :size="16"/>读取设备日志</button><button class="secondary" :disabled="!desktop||!free" :title="desktop?'打开原始 Flash 日志':'浏览器不支持原始日志解析，请使用桌面应用'" @click="fileInput?.click()"><FolderOpen :size="16"/>打开本地日志</button><button class="secondary" :disabled="!view||!desktop||!free" title="保存未修改的原始二进制日志" @click="saveRaw"><Save :size="16"/>保存原始文件</button><button class="secondary" :disabled="!view||!free" @click="exportCsv"><FileDown :size="16"/>导出 CSV</button></div><input ref="fileInput" type="file" accept=".bin,application/octet-stream" hidden @change="openLog"><p v-if="!desktop" class="footnote">浏览器只演示模拟数据；原始文件打开 / 保存和真实串口需在桌面应用使用。</p>
+          <section class="card data-actions"><div class="section-title"><HardDrive :size="19"/><strong>实验日志</strong><span v-if="view" class="subtle-tag">{{datasetSimulated?'SIMULATED':'UWPG'}}</span></div><p class="description">{{source || '尚未加载日志。设备空闲时可按组选择性读取或读取全部记录，也可打开本地 .bin 文件。'}}</p>
+            <div v-if="connected" class="session-picker">
+              <div class="session-picker-head">
+                <strong>设备数据组（{{deviceSessions.length ? `已选 ${selectedDownloadIds.length} / ${deviceSessions.length} 组 · ${fmtBytes(selectedDownloadBytes)}` : '暂无已索引会话'}}）</strong>
+                <div class="session-picker-actions">
+                  <button v-if="deviceSessions.length" class="text-button" :disabled="!free" @click="toggleAllSessions">{{allSessionsSelected?'取消全选':'全选'}}</button>
+                  <button class="text-button" :disabled="!idle||!free" @click="refreshSessions"><RefreshCw :size="14"/>刷新列表</button>
+                </div>
+              </div>
+              <div v-if="deviceSessions.length" class="session-picker-list">
+                <div v-for="(item, index) in deviceSessions" :key="item.id" class="session-item" :class="{selected:selectedDownloadIds.includes(item.id)}">
+                  <label class="session-item-check">
+                    <input type="checkbox" v-model="selectedDownloadIds" :value="item.id" :disabled="!free">
+                    <span class="session-item-main">
+                      <strong>第 {{index + 1}} 组（会话 {{item.id}}）</strong>
+                      <span class="session-item-meta">{{item.records.toLocaleString()}} 条 · {{fmtBytes(item.end - item.start)}} · {{item.utcMs ? utcText(item.utcMs) : '无 UTC'}}</span>
+                    </span>
+                  </label>
+                  <span class="subtle-tag" :class="{changed:!item.complete}">{{item.complete?'完整':'未封尾'}}</span>
+                  <button class="text-button session-only-button" :disabled="!free" @click="selectOnlySession(item.id)">仅选此组</button>
+                </div>
+              </div>
+              <p v-else class="footnote">{{(status?.end ?? 0) === 0 ? '设备 Flash 当前为空，暂无可下载的实验数据。' : '当前未获取会话索引；设备空闲后可点击“刷新列表”，或直接读取全部原始日志。'}}</p>
+              <p v-if="sessionsTruncated" class="footnote">设备记录组数超过 64 组索引上限；如需完整原始区，请全选列表或清空历史数据后再记录。</p>
+            </div>
+            <div class="button-row"><button class="soft-button" :disabled="!canDownload" :title="!connected?'请先连接设备':!idle?'设备空闲时可下载':!(status?.end)?'设备暂无数据':deviceSessions.length&&!selectedDownloadIds.length?'请至少选择一组数据':'下载所选或全部实验数据'" @click="readLog"><Download :size="16"/>{{downloadButtonLabel}}</button><button class="secondary" :disabled="!desktop||!free" :title="desktop?'打开原始 Flash 日志':'浏览器不支持原始日志解析，请使用桌面应用'" @click="fileInput?.click()"><FolderOpen :size="16"/>打开本地日志</button><button class="secondary" :disabled="!view||!desktop||!free" title="保存未修改的原始二进制日志" @click="saveRaw"><Save :size="16"/>保存原始文件</button><button class="secondary" :disabled="!view||!free" @click="exportCsv"><FileDown :size="16"/>导出 CSV</button><button class="danger-button" :disabled="!canClearDevice" :title="!connected?'请先连接设备':!idle?'设备空闲时可清空数据':!(status?.end)?'设备中暂无数据可清空':'清空设备 Flash 中的全部历史实验数据（保留已保存配置）'" @click="showClearConfirm=true"><Trash2 :size="16"/>清空设备数据</button></div><input ref="fileInput" type="file" accept=".bin,application/octet-stream" hidden @change="openLog"><p v-if="!desktop" class="footnote">浏览器只演示模拟数据；原始文件打开 / 保存和真实串口需在桌面应用使用。</p>
             <div v-if="busy==='下载日志'" class="download-progress"><div><strong>{{cancelling?'正在取消并关闭链路…':'正在分块下载…'}}</strong><span>{{fmtBytes(progress.received)}} / {{fmtBytes(progress.total)}} · {{progressPercent.toFixed(0)}}%</span></div><progress :value="progress.received" :max="progress.total||1"></progress><div><span>115200 波特率下，20 MiB 约需 30 分钟；取消后请等待一秒再重新连接。</span><button :disabled="cancelling" class="text-button" @click="cancelDownload">取消下载</button></div></div>
+            <div v-if="busy==='清空设备数据'" class="download-progress"><div><strong>正在清空设备 Flash 数据…</strong><span>{{fmtBytes(progress.received)}} / {{fmtBytes(progress.total)}} · {{progressPercent.toFixed(0)}}%</span></div><progress :value="progress.received" :max="progress.total||1"></progress><div><span>仅擦除实验日志区并保留已保存配置；清空期间请保持供电，切勿断电或贴近磁铁。</span></div></div>
           </section>
           <div class="metrics"><div class="metric"><span class="metric-label">有效记录</span><div class="metric-value">{{view?.recordCount.toLocaleString()??'—'}}<small>条</small></div><p class="metric-note">当前所选会话 · 不含绘图降采样</p></div><div class="metric"><span class="metric-label">记录会话</span><div class="metric-value">{{view?.sessions.length??'—'}}<small>轮</small></div><p class="metric-note">每轮时间单独从 start 起算</p></div><div class="metric"><span class="metric-label">CRC 有效页</span><div class="metric-value">{{view?.validPages.toLocaleString()??'—'}}<small>页</small></div><p class="metric-note">原始数据按 256 字节校验</p></div><div class="metric" :class="{attention:!!view?.rejectedPages}"><span class="metric-label">拒绝页</span><div class="metric-value">{{view?.rejectedPages.toLocaleString()??'—'}}<small>页</small></div><p class="metric-note">损坏 / 不完整页不进入 CSV</p></div></div>
           <div v-if="view" class="view-controls"><label>会话<select v-model="session" :disabled="!free"><option v-if="!view.sessions.length" :value="null">没有记录会话</option><option v-for="id in view.sessions" :key="id" :value="id">会话 {{id}}</option></select></label><label>水密度 / kg·m⁻³<input type="number" v-model.number="density" min="1" max="2000" step="0.1" :disabled="!free"></label><button class="soft-button" :disabled="!free" @click="updateView"><Check :size="15"/>应用视图</button><span>曲线显示会话 {{view.selectedSession??'—'}}<br>水密度已应用 {{appliedDensity}} kg/m³<br>UTC 锚点 {{utcText(view.utcStartMs)}}</span></div>
@@ -290,6 +371,7 @@ onUnmounted(() => { disposed = true; statusPoller.stop(); void api.disconnect().
       </aside>
     </div>
     <footer class="bottom-bar"><div class="status"><span class="tiny-dot" :class="{green:connected}"></span>{{busy?busy+'…':connected?stateLabel:'离线工作台'}}<span class="footer-divider"></span><span>{{connected&&connectionSimulated?'模拟环境':desktop?'本地桌面应用':'浏览器演示'}}</span></div><div class="bottom-actions"><span class="stop-reminder">先停止并确认空闲，再贴磁铁断电</span><button class="secondary" :disabled="!connected||!free||status?.state==='idle'" @click="control('stop')"><Square :size="16"/>停止记录</button><button class="primary" :disabled="!idle||!free" @click="control('start')"><Play :size="18"/>开始记录</button></div></footer>
-    <div v-if="showHelp" class="modal-overlay" @click.self="showHelp=false"><section class="card modal" role="dialog" aria-modal="true" aria-labelledby="help-title"><button class="close" aria-label="关闭说明" @click="showHelp=false"><X :size="20"/></button><Waves :size="30"/><h2 id="help-title">从一次可靠的记录开始。</h2><p>连接后先检查设备状态与参数。水面静置并归零，再开始实验；停止后等待状态自动更新，确认空闲和错误计数后再断电。</p><p>设备日志与本地日志共用解码流程。CSV 保留所选会话的全部有效记录；曲线只用于查看，最多显示每通道 2,000 点。不同单位使用不同图表。</p><p>“应用配置”改变设备当前行为；“保存到设备”才请求断电保留。模拟器仅在本次应用会话中保存，不代表真实 Flash 验证。浏览器不提供原始日志解析和硬件连接。</p><p>时间戳相对于每轮 start，不是入水时刻；校准 UTC 只提供会话起点的粗略锚点。RTC 使用内部 LSI，会随时间漂移，重启后未重新校准即无效；无有效锚点时日志不显示 UTC。原生轴、估计时间标志及数据质量警告应保留。</p><button class="primary" @click="showHelp=false">知道了<ChevronRight :size="16"/></button></section></div>
+    <div v-if="showHelp" class="modal-overlay" @click.self="showHelp=false"><section class="card modal" role="dialog" aria-modal="true" aria-labelledby="help-title"><button class="close" aria-label="关闭说明" @click="showHelp=false"><X :size="20"/></button><Waves :size="30"/><h2 id="help-title">从一次可靠的记录开始。</h2><p>连接后先检查设备状态与参数。水面静置并归零，再开始实验；停止后等待状态自动更新，确认空闲和错误计数后再断电。</p><p>设备日志与本地日志共用解码流程。可在数据读取页按实验组选择性下载（例如仅下载第 1 组或第 2 组），也可清空设备历史数据（保留已保存配置）。CSV 保留所选会话的全部有效记录；曲线只用于查看，最多显示每通道 2,000 点。</p><p>“应用配置”改变设备当前行为；“保存到设备”才请求断电保留。模拟器仅在本次应用会话中保存，不代表真实 Flash 验证。浏览器不提供原始日志解析和硬件连接。</p><p>时间戳相对于每轮 start，不是入水时刻；校准 UTC 只提供会话起点的粗略锚点。RTC 使用内部 LSI，会随时间漂移，重启后未重新校准即无效；无有效锚点时日志不显示 UTC。原生轴、估计时间标志及数据质量警告应保留。</p><button class="primary" @click="showHelp=false">知道了<ChevronRight :size="16"/></button></section></div>
+    <div v-if="showClearConfirm" class="modal-overlay" @click.self="showClearConfirm=false"><section class="card modal danger-modal" role="dialog" aria-modal="true" aria-labelledby="clear-title"><button class="close" aria-label="关闭确认框" @click="showClearConfirm=false"><X :size="20"/></button><AlertTriangle :size="30"/><h2 id="clear-title">确认清空设备实验数据？</h2><p>将永久擦除设备 Flash 中的全部历史实验数据（{{deviceSessions.length ? `共 ${deviceSessions.length} 组 · ` : ''}}{{fmtBytes(status?.end ?? 0)}}），操作不可撤销。</p><p>请先确认重要实验数据已经下载并保存。已保存的设备配置（记录时长、水面压力基准、上电自动记录）会保留；工作台当前已打开的本地或已下载数据不会被清除。清空期间请保持供电，切勿断电或贴近磁铁。</p><div class="modal-actions"><button class="secondary" @click="showClearConfirm=false">取消</button><button class="danger-primary" @click="clearDeviceLogs"><Trash2 :size="16"/>确认清空设备数据</button></div></section></div>
   </div>
 </template>

@@ -32,7 +32,9 @@ Rust DTO 使用 camelCase 输出到 TypeScript。修改字段时同步 `zjc-log`
 - `info` → `UWREC 1 log_limit=33550336`。精确校验型号、版本和记录区容量，不匹配就断开。
 - `config` → `UWCONFIG 1 duration_s=600 autostart=0 surface_pa=101325 persisted=0`。
 - `config set <1..600> <0|1> <30000..200000>` 仅改 RAM；`config save` 保存并回读。
-- `status`、`start`、`stop`、`zero`、`dump <地址> <长度>`。
+- `status`、`sessions`、`start`、`stop`、`zero`、`dump <地址> <长度>`、`clear YES`。
+- `sessions` → `UWSESSIONS 1 count=<N> truncated=<0|1>`，随后 `N` 行 `UWSESSION id=<id> start=<addr> end=<addr> records=<count> complete=<0|1> utc_valid=<0|1> utc_ms=<ms>`，以 `UWSESSIONS END` 结尾；仅空闲时允许，供上位机选择性下载指定组数据。
+- `clear YES` → `UWCLEAR 1 bytes=<N>`，随后设备异步自顶向下仅擦除已用日志区（保留最后 4 KiB 配置区），`status` 期间回报 `state=erasing` 和剩余字节，完成后输出 `CLEARED` 并回到 `state=idle end=0 error=0`。上位机须经用户二次确认后才发送 `clear YES`。
 - `time` → `UWTIME 1 valid=<0|1> utc_ms=<Unix毫秒>`；`time set <Unix毫秒>` 只允许空闲时由用户主动点击校时（2020年至2099年底）。重启需重新校时，LSI内部RC只提供粗略UTC；不能把毫秒字段当成毫秒级精度。
 - `dump` 先返回 `UWDUMP <地址> <长度>`，随后是指定字节数的原始二进制，可能包含换行和 `ERR` 文本。不得按行解析。
 - 设备拒绝 `ERR ...` 是业务结果，不应把会话标记故障；超时、非预期文本、长度不符、CRC/解析失败必须关闭或故障化会话。
@@ -40,7 +42,7 @@ Rust DTO 使用 camelCase 输出到 TypeScript。修改字段时同步 `zjc-log`
 
 ## 数据与导出
 
-- 下载按 8192 字节分块，显示总进度；`status.end` 为上限。取消通过关闭链路实现，提示用户等待当前块发送完再重连。
+- 下载按 8192 字节分块，显示总进度；支持按会话选择性下载（仅 `dump` 所选会话地址区间）或下载全部原始区（`status.end` 为上限）。取消通过关闭链路实现，提示用户等待当前块发送完再重连。
 - 新日志完整解析成功后才替换旧原始缓存；失败保留先前数据。
 - 原始缓存上限 33550336 字节，保存原始文件不修改内容。
 - `zjc-log` 校验 magic、版本、长度、CRC32、尾标记；坏页计数并警告，不静默丢弃。
@@ -58,7 +60,7 @@ Rust DTO 使用 camelCase 输出到 TypeScript。修改字段时同步 `zjc-log`
 - 应用和保存都由设备回读确认；声称成功前必须比对返回值。
 - 保存仅在记录器空闲、存储就绪时允许。
 - 固件用最后 4 KiB 的 16 个 256 B 页追加配置：启动取最后有效页，CRC/尾标记校验，满页仅回收该扇区。回收期间掉电可能丢失保存配置，但不影响实验日志；界面需保留该提示。
-- 已保存配置时固件拒绝 `flash_test YES`；上位机不提供整片擦除和 Flash 测试入口。
+- 已保存配置时固件拒绝 `flash_test YES`；上位机不提供整片擦除（`erase YES`）和 Flash 测试入口，仅提供带确认弹窗的日志清空入口（`clear YES`，保留配置区）。
 - 采样率与量程仍固定；开放它们必须同步修改日志元数据、解码器和记录格式版本。
 
 ## 命令与验证

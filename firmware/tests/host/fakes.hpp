@@ -58,6 +58,13 @@ struct FakeNor final : uw::NorStorage {
         busy_until = clock.now + 2000;
         return uw::Status::ok;
     }
+    uw::Status erase_block(std::uint32_t a) override {
+        if ((a & 65535u) || a >= bytes.size() || bytes.size() - a < 65536u)
+            return uw::Status::invalid;
+        std::fill_n(bytes.data() + a, 65536, 0xff);
+        busy_until = clock.now + 4000;
+        return uw::Status::ok;
+    }
     uw::Status erase_all() override {
         std::fill(bytes.begin(), bytes.end(), 0xff);
         busy_until = clock.now + 2000;

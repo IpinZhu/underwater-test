@@ -104,6 +104,9 @@ void test_flash() {
     CHECK(flash.erase_sector(1) == uw::Status::invalid);
     CHECK(uw::good(flash.erase_sector(0x01000000)));
     CHECK(spi.transactions.back()[0] == 0x21);
+    CHECK(flash.erase_block(4096) == uw::Status::invalid);
+    CHECK(uw::good(flash.erase_block(0x01010000)));
+    CHECK(spi.transactions.back()[0] == 0xdc && spi.transactions.back()[2] == 1);
     spi.busy = true;
     CHECK(flash.program(0, data.data(), 1) == uw::Status::busy);
     pass("Flash four-byte opcodes/address, page/capacity boundaries, busy");
@@ -195,6 +198,11 @@ void test_failures() {
 void test_console() {
     CHECK(uw::parse_command("erase YES").type == uw::CommandType::erase);
     CHECK(uw::parse_command("erase").type == uw::CommandType::invalid);
+    CHECK(uw::parse_command("clear YES").type == uw::CommandType::clear);
+    CHECK(uw::parse_command("clear").type == uw::CommandType::invalid);
+    CHECK(uw::parse_command("clear yes").type == uw::CommandType::invalid);
+    CHECK(uw::parse_command("sessions").type == uw::CommandType::sessions);
+    CHECK(uw::parse_command("sessions 1").type == uw::CommandType::invalid);
     CHECK(uw::parse_command("dump 0x1000000 256").address == 0x1000000);
     CHECK(uw::parse_command("dump 4294967296 1").type == uw::CommandType::invalid);
     CHECK(uw::parse_command("dump 1 2 junk").type == uw::CommandType::invalid);
@@ -223,6 +231,128 @@ void test_console() {
     }
     pass("Command validation, numeric overflow, and truncated-line rejection");
 }
+void test_sessions_and_clear() {
+    FakeClock clock;
+    // 128 KiB + 4 KiB reserved config sector at limit = 131072.
+    const std::uint32_t limit = 128u * 1024;
+    FakeNor nor(clock, limit + 4096);
+    std::fill_n(nor.bytes.data() + limit, 4096, 0x5a); // Sentinel config sector.
+    const std::vector<std::uint8_t> saved_sector(nor.bytes.begin() + limit, nor.bytes.end());
+
+    uw::Recorder rec(nor, clock, limit);
+    CHECK(uw::good(rec.recover()));
+    CHECK(rec.session_count() == 0 && !rec.sessions_truncated());
+
+    // Clear when already empty succeeds immediately.
+    std::uint32_t erase_bytes = 999;
+    CHECK(uw::good(rec.start_clear(erase_bytes)) && erase_bytes == 0 && !rec.clearing());
+
+    // Session 1: UWCFG001 (no UTC), 40 records.
+    std::uint8_t meta1[64]{};
+    std::memcpy(meta1, "UWCFG001", 8);
+    CHECK(uw::good(rec.start(meta1, sizeof(meta1))));
+    for (unsigned i = 0; i < 40; ++i)
+        CHECK(rec.append(uw::Record::vector(uw::RecordType::acceleration, i * 1000, {1, 2, 3})));
+    rec.stop();
+    drain(rec, clock);
+
+    // Session 2: UWCFG002 with valid UTC, 20 records.
+    std::uint8_t meta2[64]{};
+    std::memcpy(meta2, "UWCFG002", 8);
+    const std::uint64_t utc = 1793059200000ull;
+    uw::put32(meta2 + 52, static_cast<std::uint32_t>(utc));
+    uw::put32(meta2 + 56, static_cast<std::uint32_t>(utc >> 32));
+    meta2[60] = 1;
+    CHECK(uw::good(rec.start(meta2, sizeof(meta2))));
+    for (unsigned i = 0; i < 20; ++i)
+        CHECK(rec.append(uw::Record::vector(uw::RecordType::gyro, i * 1000, {4, 5, 6})));
+    rec.stop();
+    drain(rec, clock);
+
+    // Verify live session index.
+    CHECK(rec.session_count() == 2 && !rec.sessions_truncated());
+    CHECK(rec.session_info(0).id == 1 && rec.session_info(0).start == 0 &&
+          rec.session_info(0).records == 40 && rec.session_info(0).complete &&
+          !rec.session_info(0).utc_valid);
+    CHECK(rec.session_info(1).id == 2 && rec.session_info(1).start == rec.session_info(0).end &&
+          rec.session_info(1).end == rec.end_address() && rec.session_info(1).records == 20 &&
+          rec.session_info(1).complete && rec.session_info(1).utc_valid &&
+          rec.session_info(1).utc_ms == utc);
+
+    // Reboot recovery must reproduce identical session index.
+    uw::Recorder rebooted(nor, clock, limit);
+    CHECK(uw::good(rebooted.recover()));
+    CHECK(rebooted.session_count() == 2);
+    CHECK(rebooted.session_info(0).start == rec.session_info(0).start &&
+          rebooted.session_info(0).end == rec.session_info(0).end &&
+          rebooted.session_info(0).records == 40 && !rebooted.session_info(0).utc_valid);
+    CHECK(rebooted.session_info(1).start == rec.session_info(1).start &&
+          rebooted.session_info(1).end == rec.session_info(1).end &&
+          rebooted.session_info(1).records == 20 && rebooted.session_info(1).utc_valid &&
+          rebooted.session_info(1).utc_ms == utc);
+
+    // Add enough pages to cross 64 KiB boundary so clear exercises both 64 KiB blocks and 4 KiB sectors.
+    CHECK(uw::good(rebooted.start(meta1, sizeof(meta1))));
+    for (unsigned i = 0; i < 5500; ++i) {
+        if (!rebooted.append(uw::Record::vector(uw::RecordType::acceleration, i * 1000, {7, 8, 9}))) {
+            clock.now += 2500;
+            CHECK(uw::good(rebooted.poll()));
+            CHECK(rebooted.append(uw::Record::vector(uw::RecordType::acceleration, i * 1000, {7, 8, 9})));
+        }
+        if (i % 19 == 18) {
+            clock.now += 2500;
+            CHECK(uw::good(rebooted.poll()));
+        }
+    }
+    rebooted.stop();
+    drain(rebooted, clock);
+    CHECK(rebooted.end_address() > 65536u && rebooted.session_count() == 3);
+
+    // Start top-down clear; simulate power loss after first erase step and confirm recovery stays safe.
+    CHECK(uw::good(rebooted.start_clear(erase_bytes)));
+    CHECK(erase_bytes >= 69632u && rebooted.clearing() && rebooted.busy());
+    CHECK(rebooted.end_address() == erase_bytes);
+    clock.now += 5000;
+    CHECK(rebooted.poll_clear() == uw::Status::busy); // First top sector finished, next launched.
+    CHECK(rebooted.end_address() < erase_bytes);
+
+    // Finish clearing the rest.
+    for (unsigned i = 0; i < 200 && rebooted.clearing(); ++i) {
+        clock.now += 5000;
+        const auto s = rebooted.poll_clear();
+        CHECK(s == uw::Status::busy || s == uw::Status::ok);
+    }
+    CHECK(!rebooted.clearing() && !rebooted.busy());
+    CHECK(rebooted.end_address() == 0 && rebooted.session() == 0 && rebooted.session_count() == 0);
+    // Reserved config sector MUST be completely untouched.
+    CHECK(std::equal(saved_sector.begin(), saved_sector.end(), nor.bytes.begin() + limit));
+
+    // Recording after clear starts cleanly from session 1, address 0.
+    CHECK(uw::good(rebooted.start(meta2, sizeof(meta2))));
+    rebooted.stop();
+    drain(rebooted, clock);
+    CHECK(rebooted.session() == 1 && rebooted.session_count() == 1 && rebooted.session_info(0).start == 0);
+
+    // Clear also works after hitting Status::full.
+    FakeNor small_nor(clock, 8192);
+    uw::Recorder full_rec(small_nor, clock, 4096);
+    CHECK(uw::good(full_rec.recover()));
+    CHECK(uw::good(full_rec.start(meta1, sizeof(meta1))));
+    bool hit_full = false;
+    for (unsigned i = 0; i < 500 && !hit_full; ++i) {
+        full_rec.append(uw::Record::vector(uw::RecordType::acceleration, i * 1000, {1, 2, 3}));
+        clock.now += 2500;
+        const auto s = full_rec.poll();
+        if (s == uw::Status::full)
+            hit_full = true;
+    }
+    CHECK(hit_full && full_rec.error() == uw::Status::full);
+    CHECK(uw::good(full_rec.start_clear(erase_bytes)) && erase_bytes == 4096);
+    clock.now += 5000;
+    CHECK(uw::good(full_rec.poll_clear()));
+    CHECK(full_rec.end_address() == 0 && uw::good(full_rec.error()));
+    pass("Session indexing, top-down log clear preserving config sector, and full-flash clear");
+}
 } // namespace
 unsigned extra_sensor_tests();
 unsigned settings_tests();
@@ -236,6 +366,7 @@ int main() {
     test_powerloss();
     test_failures();
     test_console();
+    test_sessions_and_clear();
     tests += extra_sensor_tests();
     tests += settings_tests();
     tests += utc_tests();

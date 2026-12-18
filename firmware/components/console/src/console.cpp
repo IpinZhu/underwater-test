@@ -77,10 +77,14 @@ Command parse_command(const char *line) {
     }
     if (equal(line, "status"))
         return {CommandType::status};
+    if (equal(line, "sessions"))
+        return {CommandType::sessions};
     if (equal(line, "start"))
         return {CommandType::start};
     if (equal(line, "stop"))
         return {CommandType::stop};
+    if (equal(line, "clear YES"))
+        return {CommandType::clear};
     if (equal(line, "erase YES"))
         return {CommandType::erase};
     if (equal(line, "zero"))

@@ -21,6 +21,7 @@ public:
     Status read(std::uint32_t address, std::uint8_t *out, std::size_t n) override;
     Status program(std::uint32_t address, const std::uint8_t *in, std::size_t n) override;
     Status erase_sector(std::uint32_t address) override;
+    Status erase_block(std::uint32_t address) override;
     Status erase_all() override;
 
 private:

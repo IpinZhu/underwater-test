@@ -107,5 +107,10 @@ Status W25q256::erase_sector(std::uint32_t address) {
         return Status::invalid;
     return begin_command(0x21, address, true);
 }
+Status W25q256::erase_block(std::uint32_t address) {
+    if (address >= bytes || (address & 65535u))
+        return Status::invalid;
+    return begin_command(0xdc, address, true);
+}
 Status W25q256::erase_all() { return begin_command(0xc7, 0, false); }
 } // namespace uw

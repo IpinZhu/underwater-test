@@ -9,7 +9,25 @@
  * See LICENSE file in the project root for full license information.
  */
 #include "uw/recording.hpp"
+#include "uw/utc.hpp"
 namespace uw {
+namespace {
+std::uint64_t get64(const std::uint8_t *p) {
+    return static_cast<std::uint64_t>(get32(p)) | (static_cast<std::uint64_t>(get32(p + 4)) << 32);
+}
+void parse_meta_utc(const Page &page, SessionInfo &info) {
+    const auto payload_size = get16(page.bytes.data() + 16);
+    if (payload_size < 61 || std::memcmp(page.bytes.data() + 20, "UWCFG002", 8) != 0)
+        return;
+    if (page.bytes[80] != 1)
+        return;
+    const auto epoch = get64(page.bytes.data() + 72);
+    if (epoch >= utc_min_ms && epoch < utc_max_ms) {
+        info.utc_valid = true;
+        info.utc_ms = epoch;
+    }
+}
+} // namespace
 Record Record::vector(RecordType type, std::uint32_t time, Vec3i v, std::uint8_t flags) {
     Record r;
     r.bytes[0] = static_cast<std::uint8_t>(type);
@@ -60,15 +78,45 @@ bool Page::erased() const {
             return false;
     return true;
 }
+void Recorder::record_page(std::uint32_t page_address, const Page &page) {
+    const auto sid = get32(page.bytes.data() + 12);
+    if (!sid)
+        return;
+    const auto type = page.bytes[5];
+    const auto count = get16(page.bytes.data() + 6);
+    SessionInfo *entry{};
+    if (session_count_ && sessions_[session_count_ - 1].id == sid) {
+        entry = &sessions_[session_count_ - 1];
+        entry->end = page_address + 256u;
+    } else if (session_count_ < max_sessions) {
+        entry = &sessions_[session_count_++];
+        *entry = {};
+        entry->id = sid;
+        entry->start = page_address;
+        entry->end = page_address + 256u;
+    } else {
+        sessions_truncated_ = true;
+        return;
+    }
+    if (type == 0 && !entry->utc_valid)
+        parse_meta_utc(page, *entry);
+    else if (type == 1)
+        entry->records += count;
+    else if (type == 2)
+        entry->complete = true;
+}
 Status Recorder::fail(Status s) {
     error_ = s;
-    active_ = writing_ = false;
+    active_ = writing_ = clearing_ = false;
     return s;
 }
 Status Recorder::recover() {
     if (busy() || !limit_ || (limit_ & 4095) || limit_ > storage_.capacity())
         return Status::invalid;
     address_ = sequence_ = session_ = committed_ = dropped_ = 0;
+    session_count_ = 0;
+    sessions_truncated_ = false;
+    clear_cursor_ = clear_remaining_ = 0;
     error_ = Status::ok;
     queue_.clear();
     // Ordered append only. A dirty page invalidates the rest of its erase sector.
@@ -88,9 +136,73 @@ Status Recorder::recover() {
             session_ = session;
         if (sequence >= sequence_)
             sequence_ = sequence + 1;
+        record_page(address_, page_);
         address_ += 256;
     }
     return Status::full;
+}
+Status Recorder::launch_clear_step() {
+    std::uint32_t next{};
+    Status s{};
+    std::uint32_t timeout_us{};
+    if (clear_cursor_ >= 65536u && (clear_cursor_ & 65535u) == 0) {
+        next = clear_cursor_ - 65536u;
+        s = storage_.erase_block(next);
+        timeout_us = 5000000u;
+    } else {
+        next = clear_cursor_ - 4096u;
+        s = storage_.erase_sector(next);
+        timeout_us = 2000000u;
+    }
+    if (!good(s))
+        return fail(s);
+    clear_cursor_ = next;
+    clear_deadline_ = clock_.micros() + timeout_us;
+    return Status::ok;
+}
+Status Recorder::start_clear(std::uint32_t &bytes_to_erase) {
+    bytes_to_erase = 0;
+    if (busy())
+        return Status::busy;
+    if (!limit_ || (limit_ & 4095u) || limit_ > storage_.capacity())
+        return Status::invalid;
+    const auto raw_end = (address_ + 4095u) & ~4095u;
+    const auto erase_end = raw_end > limit_ ? limit_ : raw_end;
+    bytes_to_erase = erase_end;
+    error_ = Status::ok;
+    if (!erase_end) {
+        address_ = sequence_ = session_ = committed_ = dropped_ = 0;
+        session_count_ = 0;
+        sessions_truncated_ = false;
+        queue_.clear();
+        return Status::ok;
+    }
+    clear_cursor_ = erase_end;
+    clear_remaining_ = erase_end;
+    clearing_ = true;
+    return launch_clear_step();
+}
+Status Recorder::poll_clear() {
+    if (!clearing_)
+        return error_;
+    bool idle{};
+    auto s = storage_.ready(idle);
+    if (!good(s))
+        return fail(s);
+    if (!idle)
+        return due(clock_.micros(), clear_deadline_) ? fail(Status::timeout) : Status::busy;
+    clear_remaining_ = clear_cursor_;
+    if (clear_cursor_ > 0) {
+        s = launch_clear_step();
+        return good(s) ? Status::busy : s;
+    }
+    clearing_ = false;
+    s = recover();
+    if (!good(s))
+        return fail(s);
+    if (address_ != 0)
+        return fail(Status::corrupt);
+    return Status::ok;
 }
 Status Recorder::launch() {
     if (address_ >= limit_ || limit_ - address_ < 256)
@@ -146,6 +258,7 @@ Status Recorder::poll() {
             return fail(s);
         if (verify.bytes != page_.bytes || !verify.valid())
             return fail(Status::corrupt);
+        record_page(address_, page_);
         const bool footer = page_.bytes[5] == 2;
         address_ += 256;
         ++sequence_;

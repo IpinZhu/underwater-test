@@ -56,6 +56,8 @@ private:
     std::uint32_t next_fifo_{}, next_mag_{}, next_voltage_{}, session_start_{}, acc_samples_{},
         gyr_samples_{}, mag_samples_{}, fifo_losses_{}, io_errors_{}, imu_start_edge_{};
     std::uint32_t dump_address_{}, dump_left_{}, erase_deadline_{};
-    bool erasing_{}, have_pressure_{}, recording_was_active_{}, fault_reported_{};
+    std::size_t session_stream_index_{};
+    bool erasing_{}, clearing_logs_{}, sessions_streaming_{}, have_pressure_{}, recording_was_active_{},
+        fault_reported_{};
 };
 } // namespace uw

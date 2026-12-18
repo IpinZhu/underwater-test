@@ -41,7 +41,8 @@ void finish_line(char *out, std::size_t capacity) {
 }
 } // namespace
 bool Application::settings_ready() const {
-    return !recorder_.busy() && !erasing_ && !dump_left_ && good(flash_status_) && good(settings_status_);
+    return !recorder_.busy() && !erasing_ && !clearing_logs_ && !dump_left_ && !sessions_streaming_ &&
+           good(flash_status_) && good(settings_status_);
 }
 void Application::report_settings() {
     if (!good(settings_status_)) {
@@ -70,9 +71,9 @@ void Application::report() {
         out, sizeof(out),
         "state=%s session=%lu end=%lu committed=%lu queued=%lu dropped=%lu fifo_loss=%lu io_errors=%lu "
         "acc=%lu gyro=%lu mag=%lu irq_acc=%lu irq_gyro=%lu supply_mv=%u error=%u\r\n",
-        erasing_             ? "erasing"
-        : recorder_.active() ? "recording/draining"
-                             : "idle",
+        (erasing_ || recorder_.clearing()) ? "erasing"
+        : recorder_.active()               ? "recording/draining"
+                                           : "idle",
         static_cast<unsigned long>(recorder_.session()), static_cast<unsigned long>(recorder_.end_address()),
         static_cast<unsigned long>(recorder_.committed_records()),
         static_cast<unsigned long>(recorder_.queued()), static_cast<unsigned long>(recorder_.dropped()),
@@ -87,7 +88,7 @@ void Application::start() {
     text("ERR hardware-test build cannot record\r\n");
     return;
 #endif
-    if (erasing_ || dump_left_ || recorder_.busy()) {
+    if (erasing_ || clearing_logs_ || dump_left_ || sessions_streaming_ || recorder_.busy()) {
         text("ERR busy\r\n");
         return;
     }
@@ -135,13 +136,13 @@ void Application::start() {
     text("OK recording; send stop and wait for STOPPED before applying magnet\r\n");
 }
 void Application::command(const Command &cmd) {
-    if (dump_left_)
-        return; // Do not interleave text with binary stream.
+    if (dump_left_ || sessions_streaming_)
+        return; // Do not interleave text with binary or multi-line stream.
     switch (cmd.type) {
     case CommandType::help:
-        text("help | info | time | time set <utc_ms> | status | sensors | zero | start | stop | config | "
-             "config set <duration_s> <autostart> <surface_pa> | config save | "
-             "dump <address> <bytes> | erase YES | flash_test YES\r\n");
+        text("help | info | time | time set <utc_ms> | status | sessions | sensors | zero | start | stop | "
+             "config | config set <duration_s> <autostart> <surface_pa> | config save | "
+             "dump <address> <bytes> | clear YES | erase YES | flash_test YES\r\n");
         break;
     case CommandType::info: {
         char out[64]{};
@@ -154,7 +155,7 @@ void Application::command(const Command &cmd) {
         report_time();
         break;
     case CommandType::time_set:
-        if (erasing_ || recorder_.busy() || dump_left_)
+        if (erasing_ || clearing_logs_ || recorder_.busy() || dump_left_ || sessions_streaming_)
             text("ERR time sync requires idle\r\n");
         else if (!utc_.set(cmd.utc_ms))
             text("ERR RTC unavailable or invalid UTC\r\n");
@@ -186,6 +187,25 @@ void Application::command(const Command &cmd) {
         break;
     case CommandType::status:
         report();
+        break;
+    case CommandType::sessions:
+        if (recorder_.busy() || erasing_ || clearing_logs_ || !good(flash_status_)) {
+            text("ERR sessions requires idle/ready storage\r\n");
+            break;
+        }
+        {
+            char out[64]{};
+            std::snprintf(out, sizeof(out), "UWSESSIONS 1 count=%lu truncated=%u\r\n",
+                          static_cast<unsigned long>(recorder_.session_count()),
+                          unsigned(recorder_.sessions_truncated()));
+            text(out);
+            if (!recorder_.session_count()) {
+                text("UWSESSIONS END\r\n");
+            } else {
+                session_stream_index_ = 0;
+                sessions_streaming_ = true;
+            }
+        }
         break;
     case CommandType::start:
         start();
@@ -226,8 +246,26 @@ void Application::command(const Command &cmd) {
         text(out);
         break;
     }
+    case CommandType::clear:
+        if (recorder_.busy() || erasing_ || clearing_logs_ || !good(flash_status_)) {
+            text("ERR busy/not ready\r\n");
+            break;
+        }
+        {
+            std::uint32_t bytes{};
+            const auto s = recorder_.start_clear(bytes);
+            if (!good(s)) {
+                text("ERR clear command\r\n");
+                break;
+            }
+            clearing_logs_ = recorder_.clearing();
+            char out[64]{};
+            std::snprintf(out, sizeof(out), "UWCLEAR 1 bytes=%lu\r\n", static_cast<unsigned long>(bytes));
+            text(out);
+        }
+        break;
     case CommandType::erase:
-        if (recorder_.busy() || erasing_ || !good(flash_status_)) {
+        if (recorder_.busy() || erasing_ || clearing_logs_ || !good(flash_status_)) {
             text("ERR busy/not ready\r\n");
             break;
         }
@@ -240,8 +278,8 @@ void Application::command(const Command &cmd) {
         text("ERASING all Flash, including old experiments; keep power connected\r\n");
         break;
     case CommandType::dump:
-        if (recorder_.busy() || erasing_ || !good(flash_status_) || cmd.address >= config::test_sector ||
-            cmd.size > config::test_sector - cmd.address) {
+        if (recorder_.busy() || erasing_ || clearing_logs_ || !good(flash_status_) ||
+            cmd.address >= config::test_sector || cmd.size > config::test_sector - cmd.address) {
             text("ERR dump range/busy\r\n");
             break;
         }
@@ -270,7 +308,7 @@ void Application::command(const Command &cmd) {
     }
 }
 void Application::sample(std::uint32_t now) {
-    if (!erasing_ && good(pressure_status_)) {
+    if (!erasing_ && !clearing_logs_ && good(pressure_status_)) {
         bool fresh{};
         const auto s = pressure_.poll(pressure_sample_, fresh);
         if (!good(s))
@@ -372,7 +410,39 @@ void Application::background() {
         }
         return;
     }
-    if (dump_left_ && serial_.available() >= 256) {
+    if (clearing_logs_) {
+        const auto s = recorder_.poll_clear();
+        if (s == Status::busy)
+            return;
+        clearing_logs_ = false;
+        if (!good(s)) {
+            flash_status_ = s;
+            text("ERR clear failed/timed out\r\n");
+        } else {
+            text("CLEARED\r\n");
+        }
+        return;
+    }
+    while (sessions_streaming_ && serial_.available() >= 128) {
+        if (session_stream_index_ < recorder_.session_count()) {
+            const auto &info = recorder_.session_info(session_stream_index_++);
+            char out[128]{};
+            std::snprintf(out, sizeof(out),
+                          "UWSESSION id=%lu start=%lu end=%lu records=%lu complete=%u utc_valid=%u utc_ms=",
+                          static_cast<unsigned long>(info.id), static_cast<unsigned long>(info.start),
+                          static_cast<unsigned long>(info.end), static_cast<unsigned long>(info.records),
+                          unsigned(info.complete), unsigned(info.utc_valid));
+            append_u64(out, sizeof(out), info.utc_valid ? info.utc_ms : 0u);
+            finish_line(out, sizeof(out));
+            text(out);
+            serial_.poll();
+        } else {
+            text("UWSESSIONS END\r\n");
+            sessions_streaming_ = false;
+            serial_.poll();
+        }
+    }
+    for (unsigned pages = 0; pages < 4 && dump_left_ && serial_.available() >= 256; ++pages) {
         std::uint8_t data[256]{};
         const auto n = dump_left_ > 256 ? 256 : dump_left_;
         const auto s = flash_.read(dump_address_, data, n);
@@ -380,10 +450,11 @@ void Application::background() {
             dump_left_ = 0;
             return;
         } // Receiver detects a short/CRC-failed stream.
-        if (serial_.write(data, n)) {
-            dump_address_ += n;
-            dump_left_ -= n;
-        }
+        if (!serial_.write(data, n))
+            break;
+        dump_address_ += n;
+        dump_left_ -= n;
+        serial_.poll();
     }
     const auto s = recorder_.poll();
     if (!good(s) && !fault_reported_) {
@@ -425,7 +496,7 @@ void Application::flash_test() {
         text("FLASH TEST PASS (>16MiB four-byte address, full page); reserved last sector changed\r\n");
 }
 void Application::run() {
-    board::initialize();
+    board::initialize(config::uart_baud);
     text("\r\nUnderwater recorder v0.1; 115200 8N1; initialization may scan existing Flash\r\n");
     serial_.poll();
     flash_status_ = flash_.initialize();

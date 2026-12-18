@@ -60,7 +60,7 @@ int uw_generated_rtc_initialize(void) {
     }
     return 1;
 }
-void uw_generated_initialize(void) {
+void uw_generated_initialize(uint32_t uart_baud) {
     HAL_Init();
     SystemClock_Config();
     // Do not call generated MX_GPIO_Init: it drives the IMU DRDY pin as an output.
@@ -70,6 +70,9 @@ void uw_generated_initialize(void) {
     MX_SPI1_Init();
     MX_USART1_UART_Init();
     // Override unsafe/generated defaults here, outside mcu/.
+    huart1.Init.BaudRate = uart_baud;
+    if (HAL_UART_Init(&huart1) != HAL_OK)
+        Error_Handler();
     hspi1.Init.DataSize = SPI_DATASIZE_8BIT;
     hspi1.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_16; /* 80 MHz / 16 = 5 MHz */
     hspi1.Init.NSSPMode = SPI_NSS_PULSE_DISABLE;

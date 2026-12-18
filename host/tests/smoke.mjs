@@ -119,8 +119,15 @@ try {
   await wait(`document.querySelector('.status-auto-state').title!==${JSON.stringify(refreshTitle)}`);
   assert.equal(await evaluate("document.querySelectorAll('.log-entry').length"), logCount, '自动刷新不应持续增加操作日志');
   assert.equal(await evaluate("document.querySelector('.status-auto-state').textContent"), '自动刷新');
-  await click('读取设备日志');
+  assert.equal(await evaluate("document.querySelectorAll('.session-item').length"), 2, '连接后应列出设备中的 2 组实验数据');
+  await evaluate("document.querySelectorAll('.session-only-button')[0].click()");
+  await click('下载所选（1 组）');
   await wait("document.querySelector('.raw-preview') && !document.querySelector('.download-progress')");
+  assert.equal(await evaluate("document.querySelectorAll('.view-controls select option').length"), 1, '选择性下载应只包含所选的 1 组会话');
+  assert.equal(await evaluate("document.querySelector('.view-controls select').value"), '1');
+  await click('全选');
+  await click('读取设备日志');
+  await wait("document.querySelectorAll('.view-controls select option').length===2 && !document.querySelector('.download-progress')");
   await fill('.view-controls select', '2'); await click('应用视图');
   await wait("document.querySelector('.notice').textContent.includes('会话与水密度已应用')");
   await wait("!document.querySelector('.bottom-actions .primary').disabled");
@@ -242,12 +249,28 @@ try {
     await click('取消下载');
     await wait("!document.querySelector('.download-progress') && !document.querySelector('.connection-pill').classList.contains('online')");
     assert(await evaluate("!!document.querySelector('.raw-preview')"), '取消下载应保留先前数据');
+    await click('连接模拟器');
+    await wait("document.querySelector('.connection-pill').classList.contains('online')");
+    await click('清空设备数据');
+    await wait("document.querySelector('.danger-modal')");
+    await click('确认清空设备数据');
+    await wait("document.querySelector('.notice').textContent.includes('已清空') && !document.querySelector('.download-progress')");
+    assert.equal(await evaluate("document.querySelector('.flash-storage meter').value"), 0, '清空后已用空间应归零');
+    assert.equal(await evaluate("document.querySelectorAll('.session-item').length"), 0, '清空后设备会话列表应为空');
+    assert(await evaluate("!!document.querySelector('.raw-preview')"), '清空设备数据不应删除工作台已打开的数据');
+    await click('断开设备');
+    await wait("!document.querySelector('.connection-pill').classList.contains('online')");
     const csv = await fs.readFile(path.join(output, 'zjc-simulated.csv'), 'utf8');
     assert.match(csv, /^﻿session,type,time_us,flags/);
     assert.match(csv.split('\r\n')[0], /,utc_ms,utc_iso$/);
     assert(csv.split('\r\n').slice(1).some(line => line.split(',')[16] !== '' && line.split(',')[17].endsWith('Z')), '已校时模拟会话应输出UTC');
     assert(csv.split('\r\n').length > 4000, 'CSV应包含全量记录而非预览');
   } else {
+    await click('清空设备数据');
+    await wait("document.querySelector('.danger-modal')");
+    await click('确认清空设备数据');
+    await wait("document.querySelector('.notice').textContent.includes('已清空') && !document.querySelector('.download-progress')");
+    assert.equal(await evaluate("document.querySelector('.flash-storage meter').value"), 0);
     await click('断开设备');
     await wait("!document.querySelector('.connection-pill').classList.contains('online')");
   }

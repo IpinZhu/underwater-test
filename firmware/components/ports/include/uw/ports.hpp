@@ -40,6 +40,7 @@ public:
     // Return once accepted. Call ready() to detect completion.
     virtual Status program(std::uint32_t address, const std::uint8_t *data, std::size_t size) = 0;
     virtual Status erase_sector(std::uint32_t address) = 0;
+    virtual Status erase_block(std::uint32_t address) = 0;
     virtual Status erase_all() = 0;
 };
 } // namespace uw

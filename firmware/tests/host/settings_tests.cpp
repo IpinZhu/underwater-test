@@ -37,6 +37,14 @@ struct ControlledNor final : uw::NorStorage {
             nor.fail_next = true;
         return nor.erase_sector(address);
     }
+    uw::Status erase_block(std::uint32_t address) override {
+        if (erase_error)
+            return uw::Status::io;
+        ++erases;
+        if (fail_after_erase)
+            nor.fail_next = true;
+        return nor.erase_block(address);
+    }
     uw::Status erase_all() override { return nor.erase_all(); }
 };
 void test_settings_bounds() {

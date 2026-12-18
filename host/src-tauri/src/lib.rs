@@ -7,7 +7,9 @@ use tauri::{
     Manager, State,
 };
 use tokio::sync::{watch, Mutex as AsyncMutex};
-use zjc_device::{Config, Connection, ControlResult, Device, DeviceStatus, Parameters, TimeStatus};
+use zjc_device::{
+    Config, Connection, ControlResult, Device, DeviceStatus, Parameters, SessionList, TimeStatus,
+};
 use zjc_log::LogView;
 
 type Result<T> = std::result::Result<T, String>;
@@ -164,6 +166,33 @@ async fn control(action: String, state: State<'_, AppState>) -> Result<ControlRe
     clear_fault(&mut guard).await;
     result
 }
+#[tauri::command]
+async fn list_sessions(state: State<'_, AppState>) -> Result<SessionList> {
+    let mut guard = state.device.lock().await;
+    let result = guard
+        .as_mut()
+        .ok_or("设备未连接；请重新连接")?
+        .list_sessions()
+        .await;
+    clear_fault(&mut guard).await;
+    result
+}
+#[tauri::command]
+async fn clear_device_logs(
+    on_progress: Channel<Progress>,
+    state: State<'_, AppState>,
+) -> Result<DeviceStatus> {
+    let mut guard = state.device.lock().await;
+    let result = guard
+        .as_mut()
+        .ok_or("设备未连接；请重新连接")?
+        .clear_logs(|received, total| {
+            let _ = on_progress.send(Progress { received, total });
+        })
+        .await;
+    clear_fault(&mut guard).await;
+    result
+}
 #[derive(Clone, Serialize)]
 struct Progress {
     received: usize,
@@ -171,6 +200,7 @@ struct Progress {
 }
 #[tauri::command]
 async fn download_log(
+    session_ids: Option<Vec<u32>>,
     on_progress: Channel<Progress>,
     state: State<'_, AppState>,
 ) -> Result<LogView> {
@@ -178,8 +208,16 @@ async fn download_log(
     let data = {
         let mut guard = state.device.lock().await;
         let device = guard.as_mut().ok_or("设备未连接；请重新连接")?;
+        let progress_cb = |received, total| {
+            let _ = on_progress.send(Progress { received, total });
+        };
         let result = tokio::select! {
-            data = device.download(|received, total| { let _ = on_progress.send(Progress { received, total }); }) => data,
+            data = async {
+                match session_ids.as_deref() {
+                    Some(ids) if !ids.is_empty() => device.download_sessions(ids, progress_cb).await,
+                    _ => device.download(progress_cb).await,
+                }
+            } => data,
             _ = cancel.changed() => Err("下载已取消，串口已关闭；设备可能仍在发送当前块，请等待一秒后重新连接".into()),
         };
         match result {
@@ -297,6 +335,8 @@ pub fn run() {
             write_parameters,
             save_parameters,
             device_status,
+            list_sessions,
+            clear_device_logs,
             time_status,
             sync_time,
             control,

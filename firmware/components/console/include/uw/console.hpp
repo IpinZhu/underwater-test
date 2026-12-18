@@ -12,8 +12,8 @@
 #include "uw/core.hpp"
 namespace uw {
 enum class CommandType {
-    help, info, status, start, stop, erase, dump, zero, sensors, flash_test, config, config_set, config_save,
-    time, time_set, invalid
+    help, info, status, sessions, start, stop, clear, erase, dump, zero, sensors, flash_test, config,
+    config_set, config_save, time, time_set, invalid
 };
 struct Command {
     CommandType type{CommandType::invalid};

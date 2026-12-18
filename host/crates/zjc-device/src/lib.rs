@@ -7,9 +7,11 @@ use std::{
 use tokio::time::timeout;
 
 pub const LOG_LIMIT: u32 = 32 * 1024 * 1024 - 4096;
+pub const SERIAL_BAUD: u32 = 115_200;
 const UTC_MIN_MS: u64 = 1_577_836_800_000;
 const UTC_MAX_MS_EXCLUSIVE: u64 = 4_102_444_800_000;
 const CHUNK: u32 = 8192;
+const MAX_SESSIONS_RESPONSE: usize = 256;
 type Result<T> = std::result::Result<T, String>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -87,12 +89,35 @@ impl Default for TimeStatus {
         }
     }
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceSession {
+    pub id: u32,
+    pub start: u32,
+    pub end: u32,
+    pub records: u32,
+    pub complete: bool,
+    pub utc_ms: Option<u64>,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionList {
+    pub sessions: Vec<DeviceSession>,
+    pub truncated: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadRange {
+    pub start: u32,
+    pub end: u32,
+}
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Connection {
     pub parameters: Parameters,
     pub status: DeviceStatus,
     pub time_status: TimeStatus,
+    pub sessions: SessionList,
     pub simulated: bool,
 }
 #[derive(Serialize)]
@@ -187,6 +212,65 @@ pub fn parse_status(line: &str) -> Result<DeviceStatus> {
         error: number(line, "error")?,
     })
 }
+pub fn parse_sessions_header(line: &str) -> Result<(usize, bool)> {
+    let parts: Vec<_> = line.split_whitespace().collect();
+    if parts.len() != 4 || parts[0] != "UWSESSIONS" || parts[1] != "1" {
+        return Err("不支持的设备会话列表协议".into());
+    }
+    let count = number(line, "count")? as usize;
+    if count > MAX_SESSIONS_RESPONSE {
+        return Err("设备返回会话数量超出上限".into());
+    }
+    let truncated = boolean(line, "truncated")?;
+    Ok((count, truncated))
+}
+pub fn parse_session_line(line: &str) -> Result<DeviceSession> {
+    let parts: Vec<_> = line.split_whitespace().collect();
+    if parts.len() != 8 || parts[0] != "UWSESSION" {
+        return Err("设备会话项格式无效".into());
+    }
+    let id = number(line, "id")?;
+    let start = number(line, "start")?;
+    let end = number(line, "end")?;
+    if id == 0 || start >= end || end > LOG_LIMIT || start % 256 != 0 || end % 256 != 0 {
+        return Err("设备会话地址范围无效或未对齐".into());
+    }
+    let records = number(line, "records")?;
+    let complete = boolean(line, "complete")?;
+    let utc_valid = boolean(line, "utc_valid")?;
+    let utc_raw: u64 = field(line, "utc_ms")?
+        .parse()
+        .map_err(|_| "设备会话 UTC 毫秒格式无效")?;
+    let utc_ms = if utc_valid {
+        if !(UTC_MIN_MS..UTC_MAX_MS_EXCLUSIVE).contains(&utc_raw) {
+            return Err("设备会话 UTC 时间超出支持范围".into());
+        }
+        Some(utc_raw)
+    } else if utc_raw == 0 {
+        None
+    } else {
+        return Err("设备会话未校时却返回非零 UTC".into());
+    };
+    Ok(DeviceSession {
+        id,
+        start,
+        end,
+        records,
+        complete,
+        utc_ms,
+    })
+}
+pub fn parse_clear_ack(line: &str) -> Result<u32> {
+    let parts: Vec<_> = line.split_whitespace().collect();
+    if parts.len() != 3 || parts[0] != "UWCLEAR" || parts[1] != "1" {
+        return Err("不支持的设备清空协议".into());
+    }
+    let bytes = number(line, "bytes")?;
+    if bytes > LOG_LIMIT || bytes % 4096 != 0 {
+        return Err("设备返回清空字节数越界或未对齐".into());
+    }
+    Ok(bytes)
+}
 
 pub struct Wire {
     link: Link,
@@ -237,6 +321,8 @@ impl Wire {
                     || line.starts_with("Underwater recorder ")
                     || line.starts_with("READY:")
                     || line.starts_with("STOPPED")
+                    || line == "CLEARED"
+                    || line == "ERASED"
                     || line.starts_with("HARDWARE TEST MODE:"))
                 {
                     return Err(format!("非预期设备应答：{line}"));
@@ -283,12 +369,51 @@ impl Wire {
             }
         }
     }
+    async fn read_sessions(&mut self) -> Result<SessionList> {
+        let header = self.exchange("sessions", "UWSESSIONS ", 10).await?;
+        let (count, truncated) = parse_sessions_header(&header).inspect_err(|_| {
+            self.faulted = true;
+        })?;
+        let result = timeout(Duration::from_secs(10), async {
+            let mut sessions = Vec::with_capacity(count);
+            let mut prev_end = 0u32;
+            for _ in 0..count {
+                let line = self.line().await?;
+                let item = parse_session_line(&line)?;
+                if item.start < prev_end {
+                    return Err("设备会话地址顺序重叠或倒序".into());
+                }
+                prev_end = item.end;
+                sessions.push(item);
+            }
+            let end_line = self.line().await?;
+            if end_line != "UWSESSIONS END" {
+                return Err(format!("设备会话列表结束标记异常：{end_line}"));
+            }
+            Ok::<_, String>(SessionList {
+                sessions,
+                truncated,
+            })
+        })
+        .await;
+        match result {
+            Ok(Ok(list)) => Ok(list),
+            other => {
+                self.faulted = true;
+                match other {
+                    Ok(Err(e)) => Err(e),
+                    _ => Err("读取设备会话列表超时；已断开，请重新连接".into()),
+                }
+            }
+        }
+    }
 }
 
 pub struct Simulator {
     parameters: Parameters,
     status: DeviceStatus,
     time_anchor: Option<(u64, Instant)>,
+    log: Vec<u8>,
 }
 pub enum Device {
     Serial(Wire),
@@ -297,7 +422,8 @@ pub enum Device {
 impl Device {
     pub async fn connect(port: &str, simulated: bool) -> Result<(Self, Connection)> {
         let mut device = if simulated {
-            let end = zjc_log::demo_log().len() as u32;
+            let log = zjc_log::demo_log();
+            let end = log.len() as u32;
             Self::Simulated(Simulator {
                 parameters: Parameters {
                     config: Config::default(),
@@ -309,14 +435,17 @@ impl Device {
                     ..Default::default()
                 },
                 time_anchor: None,
+                log,
             })
         } else {
             if port.trim().is_empty() || port.len() > 256 {
                 return Err("请选择或输入串口".into());
             }
-            let link = Link::serial(port, 115200)
+            let mut link = Link::serial(port, SERIAL_BAUD)
                 .await
                 .map_err(|e| format!("打开串口失败：{e}"))?;
+            // Discard stale bytes buffered by USB-UART/DAPLink before handshake.
+            while let Ok(Ok(_)) = timeout(Duration::from_millis(50), link.receive()).await {}
             Self::Serial(Wire::new(link))
         };
         let result = async {
@@ -326,10 +455,19 @@ impl Device {
                     return Err("设备型号、协议版本或 Flash 布局不匹配，请更新配套固件".into());
                 }
             }
+            let parameters = device.parameters().await?;
+            let status = device.status().await?;
+            let time_status = device.time_status().await?;
+            let sessions = if status.state == "idle" {
+                device.list_sessions().await?
+            } else {
+                SessionList::default()
+            };
             Ok(Connection {
-                parameters: device.parameters().await?,
-                status: device.status().await?,
-                time_status: device.time_status().await?,
+                parameters,
+                status,
+                time_status,
+                sessions,
                 simulated,
             })
         }
@@ -537,35 +675,190 @@ impl Device {
             parameters: self.parameters().await?,
         })
     }
-    pub async fn download(&mut self, mut progress: impl FnMut(usize, usize)) -> Result<Vec<u8>> {
+    pub async fn list_sessions(&mut self) -> Result<SessionList> {
+        self.require_idle().await?;
+        match self {
+            Self::Simulated(sim) => Ok(SessionList {
+                sessions: zjc_log::index_sessions(&sim.log)
+                    .into_iter()
+                    .map(|s| DeviceSession {
+                        id: s.id,
+                        start: s.start,
+                        end: s.end,
+                        records: s.records,
+                        complete: s.complete,
+                        utc_ms: s.utc_ms,
+                    })
+                    .collect(),
+                truncated: false,
+            }),
+            Self::Serial(wire) => wire.read_sessions().await,
+        }
+    }
+    pub async fn download(&mut self, progress: impl FnMut(usize, usize)) -> Result<Vec<u8>> {
+        self.download_ranges(None, progress).await
+    }
+    pub async fn download_sessions(
+        &mut self,
+        session_ids: &[u32],
+        progress: impl FnMut(usize, usize),
+    ) -> Result<Vec<u8>> {
+        if session_ids.is_empty() {
+            return Err("请至少选择一组数据".into());
+        }
+        let list = self.list_sessions().await?;
+        let mut ranges = Vec::new();
+        for item in &list.sessions {
+            if session_ids.contains(&item.id) {
+                ranges.push(DownloadRange {
+                    start: item.start,
+                    end: item.end,
+                });
+            }
+        }
+        for id in session_ids {
+            if !list.sessions.iter().any(|item| item.id == *id) {
+                return Err(format!("设备中不存在会话 {id}，请先刷新会话列表"));
+            }
+        }
+        self.download_ranges(Some(&ranges), progress).await
+    }
+    pub async fn download_ranges(
+        &mut self,
+        ranges: Option<&[DownloadRange]>,
+        mut progress: impl FnMut(usize, usize),
+    ) -> Result<Vec<u8>> {
         self.require_idle().await?;
         let status = self.status().await?;
-        let total = status.end;
-        progress(0, total as usize);
+        let plan: Vec<DownloadRange> = match ranges {
+            None => {
+                if status.end == 0 {
+                    progress(0, 0);
+                    return Ok(Vec::new());
+                }
+                vec![DownloadRange {
+                    start: 0,
+                    end: status.end,
+                }]
+            }
+            Some(list) => {
+                if list.is_empty() {
+                    return Err("下载范围不能为空".into());
+                }
+                for range in list {
+                    if range.start >= range.end
+                        || range.end > status.end
+                        || range.end > LOG_LIMIT
+                        || range.start % 256 != 0
+                        || range.end % 256 != 0
+                    {
+                        return Err("下载范围无效、越界或未按 256 字节对齐".into());
+                    }
+                }
+                list.to_vec()
+            }
+        };
+        let total: usize = plan.iter().map(|r| (r.end - r.start) as usize).sum();
+        progress(0, total);
         match self {
-            Self::Simulated(_) => {
-                let bytes = zjc_log::demo_log();
-                progress(bytes.len(), bytes.len());
-                Ok(bytes)
+            Self::Simulated(sim) => {
+                let mut data = Vec::with_capacity(total);
+                for range in &plan {
+                    let start = range.start as usize;
+                    let end = (range.end as usize).min(sim.log.len());
+                    if start < end {
+                        data.extend_from_slice(&sim.log[start..end]);
+                    }
+                }
+                progress(data.len(), total);
+                Ok(data)
             }
             Self::Serial(wire) => {
-                let mut data = Vec::with_capacity(total as usize);
-                let mut address = 0;
-                while address < total {
-                    let size = CHUNK.min(total - address);
-                    let line = wire
-                        .exchange(&format!("dump {address} {size}"), "UWDUMP ", 4)
-                        .await?;
-                    let expected = format!("UWDUMP {address} {size}");
-                    if line != expected {
-                        wire.faulted = true;
-                        return Err("日志块地址或长度不匹配".into());
+                let mut data = Vec::with_capacity(total);
+                for range in &plan {
+                    let mut address = range.start;
+                    while address < range.end {
+                        let size = CHUNK.min(range.end - address);
+                        let line = wire
+                            .exchange(&format!("dump {address} {size}"), "UWDUMP ", 4)
+                            .await?;
+                        let expected = format!("UWDUMP {address} {size}");
+                        if line != expected {
+                            wire.faulted = true;
+                            return Err("日志块地址或长度不匹配".into());
+                        }
+                        data.extend(wire.binary(size as usize).await?);
+                        address += size;
+                        progress(data.len(), total);
                     }
-                    data.extend(wire.binary(size as usize).await?);
-                    address += size;
-                    progress(address as usize, total as usize);
                 }
                 Ok(data)
+            }
+        }
+    }
+    pub async fn clear_logs(
+        &mut self,
+        mut progress: impl FnMut(usize, usize),
+    ) -> Result<DeviceStatus> {
+        self.require_idle().await?;
+        match self {
+            Self::Simulated(sim) => {
+                let total = sim.log.len();
+                progress(0, total);
+                sim.log.clear();
+                sim.status.end = 0;
+                sim.status.session = 0;
+                sim.status.committed = 0;
+                sim.status.queued = 0;
+                sim.status.dropped = 0;
+                sim.status.fifo_loss = 0;
+                sim.status.io_errors = 0;
+                sim.status.error = 0;
+                progress(total, total);
+                Ok(sim.status.clone())
+            }
+            Self::Serial(wire) => {
+                let ack = wire.exchange("clear YES", "UWCLEAR ", 6).await?;
+                let total = parse_clear_ack(&ack).inspect_err(|_| wire.faulted = true)?;
+                progress(0, total as usize);
+                if total > 0 {
+                    let deadline = Instant::now() + Duration::from_secs(300);
+                    loop {
+                        let line = wire.exchange("status", "state=", 6).await?;
+                        let st = parse_status(&line).inspect_err(|_| wire.faulted = true)?;
+                        match st.state.as_str() {
+                            "erasing" => {
+                                let erased = (total as usize).saturating_sub(st.end as usize);
+                                progress(erased, total as usize);
+                                if Instant::now() >= deadline {
+                                    wire.faulted = true;
+                                    return Err("清空设备数据超时；请检查供电后重新连接".into());
+                                }
+                                tokio::time::sleep(Duration::from_millis(250)).await;
+                            }
+                            "idle" => {
+                                if st.error != 0 || st.end != 0 {
+                                    return Err(
+                                        "设备数据清空未完成或存储发生错误，请检查设备状态".into()
+                                    );
+                                }
+                                progress(total as usize, total as usize);
+                                return Ok(st);
+                            }
+                            _ => {
+                                wire.faulted = true;
+                                return Err("清空期间设备返回异常状态".into());
+                            }
+                        }
+                    }
+                } else {
+                    let line = wire.exchange("status", "state=", 4).await?;
+                    let st = parse_status(&line).inspect_err(|_| wire.faulted = true)?;
+                    if st.state != "idle" || st.error != 0 || st.end != 0 {
+                        return Err("设备未处于已清空的空闲状态".into());
+                    }
+                    Ok(st)
+                }
             }
         }
     }
@@ -937,6 +1230,239 @@ mod tests {
         });
         let mut wire = Wire::new(Link::tcp(&address.to_string()).await.unwrap());
         assert!(wire.exchange("config", "UWCONFIG ", 1).await.is_err());
+        assert!(wire.faulted);
+        server.await.unwrap();
+    }
+    #[test]
+    fn validates_sessions_and_clear_protocol() {
+        assert_eq!(
+            parse_sessions_header("UWSESSIONS 1 count=2 truncated=0").unwrap(),
+            (2, false)
+        );
+        assert_eq!(
+            parse_sessions_header("UWSESSIONS 1 count=0 truncated=1").unwrap(),
+            (0, true)
+        );
+        for bad in [
+            "UWSESSIONS 2 count=1 truncated=0",
+            "UWSESSIONS 1 count=257 truncated=0",
+            "UWSESSIONS 1 count=1 truncated=2",
+            "UWSESSIONS 1 count=1",
+        ] {
+            assert!(parse_sessions_header(bad).is_err(), "{bad}");
+        }
+        let s = parse_session_line(
+            "UWSESSION id=2 start=49152 end=98304 records=3600 complete=1 utc_valid=1 utc_ms=1793059200000",
+        )
+        .unwrap();
+        assert_eq!(s.id, 2);
+        assert_eq!(s.start, 49152);
+        assert_eq!(s.end, 98304);
+        assert_eq!(s.records, 3600);
+        assert!(s.complete);
+        assert_eq!(s.utc_ms, Some(1_793_059_200_000));
+        for bad in [
+            "UWSESSION id=0 start=0 end=256 records=1 complete=1 utc_valid=0 utc_ms=0",
+            "UWSESSION id=1 start=256 end=256 records=1 complete=1 utc_valid=0 utc_ms=0",
+            "UWSESSION id=1 start=1 end=256 records=1 complete=1 utc_valid=0 utc_ms=0",
+            "UWSESSION id=1 start=0 end=256 records=1 complete=1 utc_valid=0 utc_ms=123",
+            "UWSESSION id=1 start=0 end=256 records=1 complete=1 utc_valid=1 utc_ms=0",
+        ] {
+            assert!(parse_session_line(bad).is_err(), "{bad}");
+        }
+        assert_eq!(parse_clear_ack("UWCLEAR 1 bytes=0").unwrap(), 0);
+        assert_eq!(parse_clear_ack("UWCLEAR 1 bytes=4096").unwrap(), 4096);
+        assert!(parse_clear_ack("UWCLEAR 1 bytes=256").is_err());
+        assert!(parse_clear_ack("UWCLEAR 2 bytes=4096").is_err());
+    }
+    #[tokio::test]
+    async fn simulator_selective_download_and_clear_preserves_config() {
+        let (mut device, info) = Device::connect("", true).await.unwrap();
+        assert_eq!(info.sessions.sessions.len(), 2);
+        let s2 = &info.sessions.sessions[1];
+        let only_s2 = device.download_sessions(&[s2.id], |_, _| {}).await.unwrap();
+        assert_eq!(only_s2.len(), (s2.end - s2.start) as usize);
+        let view = zjc_log::decode(&only_s2, 997.0, None).unwrap();
+        assert_eq!(view.sessions, vec![2]);
+
+        let custom = Config {
+            duration_s: 90,
+            autostart: true,
+            surface_pa: 100500,
+        };
+        device.write(custom).await.unwrap();
+        device.save().await.unwrap();
+
+        let mut progress_steps = Vec::new();
+        let after = device
+            .clear_logs(|done, total| progress_steps.push((done, total)))
+            .await
+            .unwrap();
+        assert_eq!(after.end, 0);
+        assert_eq!(after.session, 0);
+        assert_eq!(
+            progress_steps.last().unwrap().0,
+            progress_steps.last().unwrap().1
+        );
+        assert!(device.list_sessions().await.unwrap().sessions.is_empty());
+        // Config must remain persisted after log clear.
+        let params = device.parameters().await.unwrap();
+        assert_eq!(params.config, custom);
+        assert!(params.persisted);
+    }
+    #[tokio::test]
+    async fn real_protocol_selective_session_download_and_clear() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let demo = zjc_log::demo_log();
+        let indexed = zjc_log::index_sessions(&demo);
+        assert_eq!(indexed.len(), 2);
+        let s2 = indexed[1].clone();
+        let demo_for_server = demo.clone();
+        let indexed_for_server = indexed.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut reader = BufReader::new(read);
+            let mut line = String::new();
+            let mut cleared = false;
+            let mut erase_polls = 0u32;
+            let mut dump_addresses = Vec::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).await.unwrap() == 0 {
+                    break;
+                }
+                let cmd = line.trim();
+                if cmd == "status" {
+                    let resp = if erase_polls > 0 {
+                        erase_polls -= 1;
+                        if erase_polls == 0 {
+                            cleared = true;
+                            write.write_all(b"CLEARED\r\n").await.unwrap();
+                            status_line()
+                                .replace("session=2", "session=0")
+                                .replace("end=256", "end=0")
+                        } else {
+                            status_line()
+                                .replace("state=idle", "state=erasing")
+                                .replace("end=256", "end=49152")
+                        }
+                    } else if cleared {
+                        status_line()
+                            .replace("session=2", "session=0")
+                            .replace("end=256", "end=0")
+                    } else {
+                        status_line().replace("end=256", &format!("end={}", demo_for_server.len()))
+                    };
+                    write.write_all(resp.as_bytes()).await.unwrap();
+                } else if cmd == "sessions" {
+                    let list = if cleared {
+                        Vec::new()
+                    } else {
+                        indexed_for_server.clone()
+                    };
+                    write
+                        .write_all(
+                            format!("UWSESSIONS 1 count={} truncated=0\r\n", list.len()).as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                    for item in list {
+                        let (uv, um) = item.utc_ms.map_or((0, 0), |v| (1, v));
+                        write
+                            .write_all(
+                                format!(
+                                    "UWSESSION id={} start={} end={} records={} complete={} utc_valid={} utc_ms={}\r\n",
+                                    item.id,
+                                    item.start,
+                                    item.end,
+                                    item.records,
+                                    u8::from(item.complete),
+                                    uv,
+                                    um
+                                )
+                                .as_bytes(),
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    write.write_all(b"UWSESSIONS END\r\n").await.unwrap();
+                } else if cmd.starts_with("dump ") {
+                    let nums: Vec<usize> = cmd
+                        .split_whitespace()
+                        .skip(1)
+                        .map(|v| v.parse().unwrap())
+                        .collect();
+                    let (addr, size) = (nums[0], nums[1]);
+                    dump_addresses.push((addr, size));
+                    write
+                        .write_all(format!("UWDUMP {addr} {size}\r\n").as_bytes())
+                        .await
+                        .unwrap();
+                    write
+                        .write_all(&demo_for_server[addr..addr + size])
+                        .await
+                        .unwrap();
+                } else if cmd == "clear YES" {
+                    let total = ((demo_for_server.len() + 4095) & !4095) as u32;
+                    erase_polls = 2;
+                    write
+                        .write_all(format!("UWCLEAR 1 bytes={total}\r\n").as_bytes())
+                        .await
+                        .unwrap();
+                } else {
+                    panic!("unexpected command: {cmd}");
+                }
+            }
+            dump_addresses
+        });
+
+        let mut device = Device::Serial(Wire::new(Link::tcp(&address.to_string()).await.unwrap()));
+        let sessions = device.list_sessions().await.unwrap();
+        assert_eq!(sessions.sessions.len(), 2);
+
+        let data = device.download_sessions(&[2], |_, _| {}).await.unwrap();
+        assert_eq!(data, demo[s2.start as usize..s2.end as usize]);
+        let view = zjc_log::decode(&data, 997.0, None).unwrap();
+        assert_eq!(view.sessions, vec![2]);
+
+        let mut clear_progress = Vec::new();
+        let after = device
+            .clear_logs(|done, total| clear_progress.push((done, total)))
+            .await
+            .unwrap();
+        assert_eq!(after.state, "idle");
+        assert_eq!(after.end, 0);
+        assert!(clear_progress.len() >= 3);
+        assert!(device.list_sessions().await.unwrap().sessions.is_empty());
+
+        device.close().await;
+        let dumps = server.await.unwrap();
+        // Must ONLY have requested bytes within session 2's range!
+        assert!(!dumps.is_empty());
+        assert!(dumps
+            .iter()
+            .all(|(addr, size)| *addr >= s2.start as usize && addr + size <= s2.end as usize));
+    }
+    #[tokio::test]
+    async fn malformed_sessions_trailer_faults_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 64];
+            let _ = stream.read(&mut buf).await.unwrap();
+            stream
+                .write_all(
+                    b"UWSESSIONS 1 count=1 truncated=0\r\nUWSESSION id=1 start=0 end=256 records=1 complete=1 utc_valid=0 utc_ms=0\r\nWRONG END\r\n",
+                )
+                .await
+                .unwrap();
+        });
+        let mut wire = Wire::new(Link::tcp(&address.to_string()).await.unwrap());
+        assert!(wire.read_sessions().await.is_err());
         assert!(wire.faulted);
         server.await.unwrap();
     }

@@ -540,3 +540,38 @@ fn analysis_packet_does_not_guess_unknown_imu_units() {
     assert_eq!(header["counts"], serde_json::json!([0, 0, 1]));
     assert_eq!(header["unknownUnits"], 2);
 }
+
+#[test]
+fn index_sessions_tracks_ranges_records_utc_and_completeness() {
+    let demo = demo_log();
+    let indexed = index_sessions(&demo);
+    assert_eq!(indexed.len(), 2);
+    assert_eq!(indexed[0].id, 1);
+    assert_eq!(indexed[0].start, 0);
+    assert_eq!(indexed[0].records, 3600);
+    assert!(indexed[0].complete);
+    assert_eq!(indexed[0].utc_ms, None);
+    assert_eq!(indexed[1].id, 2);
+    assert_eq!(indexed[1].start, indexed[0].end);
+    assert_eq!(indexed[1].end, demo.len() as u32);
+    assert_eq!(indexed[1].records, 3600);
+    assert!(indexed[1].complete);
+    assert_eq!(indexed[1].utc_ms, Some(1_793_059_200_000));
+
+    // Incomplete session followed by a corrupt page and another session.
+    let mut mixed = metadata(1, 16, 2000).to_vec();
+    mixed.extend(make_page(1, 1, 1, &vector(1, 1000, [1, 2, 3]), 1));
+    mixed.extend([0x55; PAGE_SIZE]); // corrupt page
+    mixed.extend(metadata_v2(2, MIN_UTC_MS, 1));
+    mixed.extend(make_page(1, 2, 2, &vector(2, 2000, [4, 5, 6]), 1));
+    mixed.extend(make_page(2, 2, 3, &[0u8; 8], 0));
+    let parsed = index_sessions(&mixed);
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].start, 0);
+    assert_eq!(parsed[0].end, 512);
+    assert!(!parsed[0].complete);
+    assert_eq!(parsed[1].start, 768);
+    assert_eq!(parsed[1].end, 1536);
+    assert!(parsed[1].complete);
+    assert_eq!(parsed[1].utc_ms, Some(MIN_UTC_MS));
+}

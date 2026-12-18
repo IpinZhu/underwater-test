@@ -61,6 +61,17 @@ pub struct LogView {
     pub preview: Vec<LogRow>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexedSession {
+    pub id: u32,
+    pub start: u32,
+    pub end: u32,
+    pub records: u32,
+    pub complete: bool,
+    pub utc_ms: Option<u64>,
+}
+
 #[derive(Default)]
 struct Warnings {
     items: BTreeSet<String>,
@@ -822,6 +833,54 @@ pub fn demo_log() -> Vec<u8> {
         sequence += 1;
     }
     log
+}
+
+pub fn index_sessions(data: &[u8]) -> Vec<IndexedSession> {
+    let mut sessions: Vec<IndexedSession> = Vec::new();
+    for (index, page) in data.chunks(PAGE_SIZE).enumerate() {
+        if !valid(page) {
+            continue;
+        }
+        let id = u32_at(page, 12);
+        if id == 0 {
+            continue;
+        }
+        let start = (index * PAGE_SIZE) as u32;
+        let end = start + PAGE_SIZE as u32;
+        let kind = page[5];
+        let count = u32::from(u16_at(page, 6));
+        let entry = match sessions.last_mut() {
+            Some(last) if last.id == id => {
+                last.end = end;
+                last
+            }
+            _ => {
+                sessions.push(IndexedSession {
+                    id,
+                    start,
+                    end,
+                    records: 0,
+                    complete: false,
+                    utc_ms: None,
+                });
+                sessions.last_mut().unwrap()
+            }
+        };
+        if kind == 0 && entry.utc_ms.is_none() {
+            let size = usize::from(u16_at(page, 16));
+            if size >= 61 && &page[20..28] == b"UWCFG002" && page[80] == 1 {
+                let epoch = u64_at(page, 72);
+                if (MIN_UTC_MS..MAX_UTC_MS).contains(&epoch) {
+                    entry.utc_ms = Some(epoch);
+                }
+            }
+        } else if kind == 1 {
+            entry.records = entry.records.saturating_add(count);
+        } else if kind == 2 {
+            entry.complete = true;
+        }
+    }
+    sessions
 }
 
 #[cfg(test)]
