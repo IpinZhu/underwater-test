@@ -62,7 +62,7 @@ watch(connected, active => {
   if (active) statusPoller.start();
   else { statusPoller.stop(); lastStatusAt.value = 0; }
 });
-const source = ref(''), datasetSimulated = ref(false), session = ref<number | null>(null), appliedSession = ref<number | null>(null), density = ref(997), appliedDensity = ref(997);
+const source = ref(''), lastSavedPath = ref(''), datasetSimulated = ref(false), session = ref<number | null>(null), appliedSession = ref<number | null>(null), density = ref(997), appliedDensity = ref(997);
 const group = ref('acceleration'), rangeStart = ref(0), rangeEnd = ref(60), showRecords = ref(false);
 const dirty = computed(() => !!deviceParams.value && (draft.durationS !== deviceParams.value.durationS || draft.autostart !== deviceParams.value.autostart || draft.surfacePa !== deviceParams.value.surfacePa));
 const idle = computed(() => connected.value && status.value?.state === 'idle');
@@ -213,19 +213,31 @@ async function readLog() {
     const targetIds = selective ? [...selectedDownloadIds.value].sort((a, b) => a - b) : null;
     progress.value = { received: 0, total: selective ? selectedDownloadBytes.value : (status.value?.end ?? 0) }; cancelling.value = false;
     try {
-      const result = await api.download(value => { progress.value = value; }, targetIds);
+      const { view: loadedView, savedPath, saveWarning } = await api.download(value => { progress.value = value; }, targetIds);
       if (cancelling.value) throw new Error('下载已取消');
-      session.value = result.selectedSession; density.value = appliedDensity.value = 997;
+      session.value = loadedView.selectedSession; density.value = appliedDensity.value = 997;
       datasetSimulated.value = connectionSimulated.value;
       const scope = targetIds ? `会话 ${targetIds.join(', ')}` : '全部原始日志';
       source.value = connectionSimulated.value ? `模拟实验日志 · ${scope}` : `串口 ${port.value.trim()} · ${scope}`;
-      datasetVersion.value++; acceptView(result); notify(`日志读取完成（${scope}），${result.recordCount.toLocaleString()} 条有效记录；请保存原始文件。`);
+      lastSavedPath.value = savedPath ?? '';
+      datasetVersion.value++; acceptView(loadedView);
+      if (savedPath) {
+        notify(`日志读取完成（${scope}），${loadedView.recordCount.toLocaleString()} 条有效记录，已自动保存至 ${savedPath}。`);
+      } else if (saveWarning) {
+        notify(`日志已读取（${scope}，${loadedView.recordCount.toLocaleString()} 条），但自动保存到本地失败（${saveWarning}）；请手动点击“保存原始文件”。`, true);
+      } else {
+        notify(`日志读取完成（${scope}），${loadedView.recordCount.toLocaleString()} 条有效记录；浏览器演示不写本地文件。`);
+      }
     } catch (error) {
       await api.disconnect().catch(() => {});
       clearConnectionState();
       throw new Error(`${String(error)}；下载链路已关闭，请等待一秒后重新连接。已加载的数据未改变。`);
     } finally { cancelling.value = false; }
   });
+}
+async function openDownloadFolder() {
+  try { await api.openDownloadFolder(); }
+  catch (error) { notify(`打开下载目录失败：${String(error)}`, true); }
 }
 async function clearDeviceLogs() {
   showClearConfirm.value = false;
@@ -248,7 +260,7 @@ async function openLog(event: Event) {
     if (file.size > MAX_LOG_BYTES) throw new Error('原始日志不得超过 32 MiB');
     const result = await api.load(new Uint8Array(await file.arrayBuffer()));
     session.value = result.selectedSession; density.value = appliedDensity.value = 997;
-    source.value = file.name; datasetSimulated.value = false; datasetVersion.value++; acceptView(result);
+    source.value = file.name; lastSavedPath.value = ''; datasetSimulated.value = false; datasetVersion.value++; acceptView(result);
     notify(`已打开 ${file.name}，CRC 有效页 ${result.validPages}，拒绝页 ${result.rejectedPages}。`);
   });
 }
@@ -318,7 +330,9 @@ onUnmounted(() => { disposed = true; statusPoller.stop(); void api.disconnect().
               <p v-else class="footnote">{{(status?.end ?? 0) === 0 ? '设备 Flash 当前为空，暂无可下载的实验数据。' : '当前未获取会话索引；设备空闲后可点击“刷新列表”，或直接读取全部原始日志。'}}</p>
               <p v-if="sessionsTruncated" class="footnote">设备记录组数超过 64 组索引上限；如需完整原始区，请全选列表或清空历史数据后再记录。</p>
             </div>
-            <div class="button-row"><button class="soft-button" :disabled="!canDownload" :title="!connected?'请先连接设备':!idle?'设备空闲时可下载':!(status?.end)?'设备暂无数据':deviceSessions.length&&!selectedDownloadIds.length?'请至少选择一组数据':'下载所选或全部实验数据'" @click="readLog"><Download :size="16"/>{{downloadButtonLabel}}</button><button class="secondary" :disabled="!desktop||!free" :title="desktop?'打开原始 Flash 日志':'浏览器不支持原始日志解析，请使用桌面应用'" @click="fileInput?.click()"><FolderOpen :size="16"/>打开本地日志</button><button class="secondary" :disabled="!view||!desktop||!free" title="保存未修改的原始二进制日志" @click="saveRaw"><Save :size="16"/>保存原始文件</button><button class="secondary" :disabled="!view||!free" @click="exportCsv"><FileDown :size="16"/>导出 CSV</button><button class="danger-button" :disabled="!canClearDevice" :title="!connected?'请先连接设备':!idle?'设备空闲时可清空数据':!(status?.end)?'设备中暂无数据可清空':'清空设备 Flash 中的全部历史实验数据（保留已保存配置）'" @click="showClearConfirm=true"><Trash2 :size="16"/>清空设备数据</button></div><input ref="fileInput" type="file" accept=".bin,application/octet-stream" hidden @change="openLog"><p v-if="!desktop" class="footnote">浏览器只演示模拟数据；原始文件打开 / 保存和真实串口需在桌面应用使用。</p>
+            <div class="button-row"><button class="soft-button" :disabled="!canDownload" :title="!connected?'请先连接设备':!idle?'设备空闲时可下载':!(status?.end)?'设备暂无数据':deviceSessions.length&&!selectedDownloadIds.length?'请至少选择一组数据':'下载所选或全部实验数据（自动保存原始 .bin 到本地）'" @click="readLog"><Download :size="16"/>{{downloadButtonLabel}}</button><button class="secondary" :disabled="!desktop||!free" :title="desktop?'打开原始 Flash 日志':'浏览器不支持原始日志解析，请使用桌面应用'" @click="fileInput?.click()"><FolderOpen :size="16"/>打开本地日志</button><button class="secondary" :disabled="!view||!desktop||!free" title="另存未修改的原始二进制日志" @click="saveRaw"><Save :size="16"/>保存原始文件</button><button class="secondary" :disabled="!view||!free" @click="exportCsv"><FileDown :size="16"/>导出 CSV</button><button class="danger-button" :disabled="!canClearDevice" :title="!connected?'请先连接设备':!idle?'设备空闲时可清空数据':!(status?.end)?'设备中暂无数据可清空':'清空设备 Flash 中的全部历史实验数据（保留已保存配置）'" @click="showClearConfirm=true"><Trash2 :size="16"/>清空设备数据</button></div><input ref="fileInput" type="file" accept=".bin,application/octet-stream" hidden @change="openLog">
+            <div v-if="desktop" class="auto-save-bar"><span :title="lastSavedPath">{{lastSavedPath ? `已自动保存：${lastSavedPath}` : '读取设备日志时默认自动保存原始 .bin 到本地下载目录（zjc-recorder/），不覆盖旧文件'}}</span><button class="text-button" :disabled="!free" @click="openDownloadFolder"><FolderOpen :size="15"/>打开下载目录</button></div>
+            <p v-else class="footnote">浏览器只演示模拟数据；原始文件打开 / 保存和真实串口需在桌面应用使用。</p>
             <div v-if="busy==='下载日志'" class="download-progress"><div><strong>{{cancelling?'正在取消并关闭链路…':'正在分块下载…'}}</strong><span>{{fmtBytes(progress.received)}} / {{fmtBytes(progress.total)}} · {{progressPercent.toFixed(0)}}%</span></div><progress :value="progress.received" :max="progress.total||1"></progress><div><span>115200 波特率下，20 MiB 约需 30 分钟；取消后请等待一秒再重新连接。</span><button :disabled="cancelling" class="text-button" @click="cancelDownload">取消下载</button></div></div>
             <div v-if="busy==='清空设备数据'" class="download-progress"><div><strong>正在清空设备 Flash 数据…</strong><span>{{fmtBytes(progress.received)}} / {{fmtBytes(progress.total)}} · {{progressPercent.toFixed(0)}}%</span></div><progress :value="progress.received" :max="progress.total||1"></progress><div><span>仅擦除实验日志区并保留已保存配置；清空期间请保持供电，切勿断电或贴近磁铁。</span></div></div>
           </section>

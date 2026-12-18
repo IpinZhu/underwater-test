@@ -141,9 +141,7 @@ pub(crate) fn append_log(level: Level, message: String, log: State<RunLog>) -> R
         .write(level, "workbench", &message)
         .map_err(|e| e.to_string())
 }
-#[tauri::command]
-pub(crate) fn open_log_folder(log: State<RunLog>) -> Result<(), String> {
-    let dir = log.active()?.path.parent().ok_or("日志目录不存在")?;
+pub(crate) fn open_folder(dir: &Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     let opener = PathBuf::from(std::env::var_os("SystemRoot").ok_or("无法定位 Windows 目录")?)
         .join("explorer.exe");
@@ -163,6 +161,11 @@ pub(crate) fn open_log_folder(log: State<RunLog>) -> Result<(), String> {
     #[cfg(not(unix))]
     drop(child);
     Ok(())
+}
+#[tauri::command]
+pub(crate) fn open_log_folder(log: State<RunLog>) -> Result<(), String> {
+    let dir = log.active()?.path.parent().ok_or("日志目录不存在")?;
+    open_folder(dir)
 }
 
 #[cfg(test)]

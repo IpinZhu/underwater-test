@@ -41,6 +41,11 @@ export interface LogView {
   selectedSession: number | null; sessions: number[]; recordCount: number; utcStartMs: number | null;
   validPages: number; rejectedPages: number; warnings: string[]; series: Series[]; preview: LogRow[];
 }
+export interface DownloadResult {
+  view: LogView;
+  savedPath: string | null;
+  saveWarning: string | null;
+}
 export interface Progress { received: number; total: number }
 export const desktop = isTauri();
 export const MAX_LOG_BYTES = 32 * 1024 * 1024;
@@ -290,7 +295,7 @@ export const api = {
     }
     return { message: action === 'stop' ? '已请求停止；请刷新状态，等待 idle 后再断电。' : action === 'start' ? '模拟记录已开始。' : '模拟水面压力已归零（未保存）。', status: simulatedStatus(), parameters: { ...params } };
   },
-  async download(onProgress: (progress: Progress) => void, sessionIds: number[] | null = null): Promise<LogView> {
+  async download(onProgress: (progress: Progress) => void, sessionIds: number[] | null = null): Promise<DownloadResult> {
     if (desktop) {
       const channel = new Channel<Progress>(); channel.onmessage = onProgress;
       return invoke('download_log', { sessionIds: sessionIds && sessionIds.length ? sessionIds : null, onProgress: channel });
@@ -308,7 +313,11 @@ export const api = {
     }
     downloaded = true;
     downloadedSessions = chosen.map(item => item.id);
-    return simulatedView(997, null);
+    return { view: simulatedView(997, null), savedPath: null, saveWarning: null };
+  },
+  async openDownloadFolder(): Promise<void> {
+    if (!desktop) throw new Error('打开本地目录需要桌面应用');
+    return invoke('open_download_folder');
   },
   async clearLogs(onProgress: (progress: Progress) => void): Promise<DeviceStatus> {
     if (desktop) {

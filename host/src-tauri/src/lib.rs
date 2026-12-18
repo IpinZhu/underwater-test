@@ -1,10 +1,16 @@
 mod run_log;
 
+use chrono::Local;
 use serde::Serialize;
-use std::sync::{Arc, Mutex};
+use std::{
+    fs::{self, File},
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
 use tauri::{
     ipc::{Channel, InvokeBody, Request},
-    Manager, State,
+    AppHandle, Manager, State,
 };
 use tokio::sync::{watch, Mutex as AsyncMutex};
 use zjc_device::{
@@ -18,6 +24,7 @@ struct AppState {
     device: AsyncMutex<Option<Device>>,
     cancel: watch::Sender<u64>,
     log: Mutex<Arc<Vec<u8>>>,
+    last_download_dir: Mutex<Option<PathBuf>>,
 }
 impl Default for AppState {
     fn default() -> Self {
@@ -25,6 +32,7 @@ impl Default for AppState {
             device: AsyncMutex::new(None),
             cancel: watch::channel(0).0,
             log: Mutex::new(Arc::new(Vec::new())),
+            last_download_dir: Mutex::new(None),
         }
     }
 }
@@ -210,16 +218,130 @@ struct Progress {
     received: usize,
     total: usize,
 }
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DownloadResult {
+    view: LogView,
+    saved_path: Option<String>,
+    save_warning: Option<String>,
+}
+fn download_scope_tag(session_ids: Option<&[u32]>) -> String {
+    match session_ids {
+        Some(ids) if !ids.is_empty() => {
+            let mut sorted = ids.to_vec();
+            sorted.sort_unstable();
+            sorted.dedup();
+            if sorted.len() <= 4 {
+                format!(
+                    "s{}",
+                    sorted
+                        .iter()
+                        .map(u32::to_string)
+                        .collect::<Vec<_>>()
+                        .join("-")
+                )
+            } else {
+                format!("s{}-and-{}more", sorted[0], sorted.len() - 1)
+            }
+        }
+        _ => "all".into(),
+    }
+}
+fn download_candidates(app: &AppHandle) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(dir) = app.path().download_dir() {
+        dirs.push(dir.join("zjc-recorder"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            dirs.push(parent.join("downloads"));
+        }
+    }
+    if let Ok(dir) = app.path().app_data_dir() {
+        dirs.push(dir.join("downloads"));
+    }
+    dirs
+}
+fn save_raw_in_dir(dir: &Path, stem: &str, data: &[u8]) -> std::io::Result<PathBuf> {
+    fs::create_dir_all(dir)?;
+    for attempt in 0..1000u32 {
+        let name = if attempt == 0 {
+            format!("{stem}.bin")
+        } else {
+            format!("{stem}-{attempt}.bin")
+        };
+        let path = dir.join(name);
+        match File::create_new(&path) {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(data).and_then(|()| file.flush()) {
+                    let _ = fs::remove_file(&path);
+                    return Err(err);
+                }
+                return Ok(path);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "同名文件数量超限",
+    ))
+}
+fn auto_save_raw(
+    dirs: &[PathBuf],
+    data: &[u8],
+    session_ids: Option<&[u32]>,
+    simulated: bool,
+) -> Result<PathBuf> {
+    let prefix = if simulated { "zjc-sim" } else { "zjc-log" };
+    let stem = format!(
+        "{prefix}-{}-{}",
+        Local::now().format("%Y%m%d-%H%M%S"),
+        download_scope_tag(session_ids)
+    );
+    let mut errors = Vec::new();
+    for dir in dirs {
+        match save_raw_in_dir(dir, &stem, data) {
+            Ok(path) => return Ok(path),
+            Err(err) => errors.push(format!("{}：{err}", dir.display())),
+        }
+    }
+    Err(if errors.is_empty() {
+        "未找到可用的本地下载目录".into()
+    } else {
+        errors.join("；")
+    })
+}
+#[tauri::command]
+async fn open_download_folder(app: AppHandle, state: State<'_, AppState>) -> Result<()> {
+    let cached = state
+        .last_download_dir
+        .lock()
+        .map_err(|e| e.to_string())?
+        .clone();
+    if let Some(dir) = cached.filter(|dir| dir.is_dir()) {
+        return run_log::open_folder(&dir);
+    }
+    for dir in download_candidates(&app) {
+        if fs::create_dir_all(&dir).is_ok() {
+            return run_log::open_folder(&dir);
+        }
+    }
+    Err("无法定位或创建默认下载目录".into())
+}
 #[tauri::command]
 async fn download_log(
     session_ids: Option<Vec<u32>>,
     on_progress: Channel<Progress>,
+    app: AppHandle,
     state: State<'_, AppState>,
-) -> Result<LogView> {
+) -> Result<DownloadResult> {
     let mut cancel = state.cancel.subscribe();
-    let data = {
+    let (data, simulated) = {
         let mut guard = state.device.lock().await;
         let device = guard.as_mut().ok_or("设备未连接；请重新连接")?;
+        let simulated = matches!(device, Device::Simulated(_));
         let progress_cb = |received, total| {
             let _ = on_progress.send(Progress { received, total });
         };
@@ -233,7 +355,7 @@ async fn download_log(
             _ = cancel.changed() => Err("下载已取消，串口已关闭；设备可能仍在发送当前块，请等待一秒后重新连接".into()),
         };
         match result {
-            Ok(data) => data,
+            Ok(data) => (data, simulated),
             Err(e) => {
                 if let Some(device) = guard.take() {
                     device.close().await;
@@ -247,8 +369,30 @@ async fn download_log(
     }
     let data = Arc::new(data);
     let view = decode(data.clone(), 997.0, None).await?;
-    state.store(data)?;
-    Ok(view)
+    state.store(data.clone())?;
+    let dirs = download_candidates(&app);
+    let ids_for_name = session_ids.clone();
+    let save_outcome = tokio::task::spawn_blocking(move || {
+        auto_save_raw(&dirs, &data, ids_for_name.as_deref(), simulated)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let (saved_path, save_warning) = match save_outcome {
+        Ok(path) => {
+            if let Some(parent) = path.parent() {
+                if let Ok(mut guard) = state.last_download_dir.lock() {
+                    *guard = Some(parent.to_path_buf());
+                }
+            }
+            (Some(path.to_string_lossy().into_owned()), None)
+        }
+        Err(err) => (None, Some(err)),
+    };
+    Ok(DownloadResult {
+        view,
+        saved_path,
+        save_warning,
+    })
 }
 #[tauri::command]
 async fn load_log(request: Request<'_>, state: State<'_, AppState>) -> Result<LogView> {
@@ -366,6 +510,7 @@ pub fn run() {
             control,
             download_log,
             cancel_download,
+            open_download_folder,
             load_log,
             view_log,
             analysis_data,
@@ -383,4 +528,52 @@ pub fn run() {
                 app.state::<run_log::RunLog>().finish();
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_save_raw_preserves_bytes_avoids_overwrite_and_falls_back() {
+        let root = std::env::temp_dir().join(format!(
+            "zjc-autosave-test-{}-{}",
+            std::process::id(),
+            Local::now().timestamp_nanos_opt().unwrap()
+        ));
+        let dir = root.join("downloads");
+        let payload = b"UWPG\x01\x00test-raw-payload";
+
+        let first = auto_save_raw(std::slice::from_ref(&dir), payload, Some(&[2]), false).unwrap();
+        assert!(first.file_name().unwrap().to_string_lossy().contains("-s2"));
+        assert!(first
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("zjc-log-"));
+        assert_eq!(fs::read(&first).unwrap(), payload);
+
+        let second = auto_save_raw(std::slice::from_ref(&dir), payload, Some(&[2]), false).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(fs::read(&second).unwrap(), payload);
+
+        // Regular file cannot be used as a directory -> falls back to second candidate.
+        let fallback = root.join("fallback");
+        let sim_path =
+            auto_save_raw(&[first.clone(), fallback.clone()], payload, None, true).unwrap();
+        assert_eq!(sim_path.parent(), Some(fallback.as_path()));
+        assert!(sim_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("zjc-sim-"));
+        assert!(sim_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with("-all.bin"));
+        assert_eq!(fs::read(&sim_path).unwrap(), payload);
+
+        fs::remove_dir_all(root).unwrap();
+    }
 }
