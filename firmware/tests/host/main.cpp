@@ -48,36 +48,35 @@ void test_core() {
     pass("CRC32, ring overflow/wrap, timer wrap, explicit axis transform");
 }
 void test_pressure() {
-    std::array<std::uint16_t, 8> c{0, 32768, 16384, 16000, 12000, 30000, 28000, 0};
+    // Official TE Connectivity MS5837-02BA01 datasheet calculation example.
+    const std::array<std::uint16_t, 8> ds{0, 46372, 43981, 29059, 27842, 31553, 28165, 0};
     uw::PressureSample out;
+    CHECK(uw::good(uw::Ms5837::compensate(ds, 6465444, 8077636, out)));
+    CHECK(out.temperature_centi_c == 2000);
+    CHECK(out.pressure_pa == 110002);
+
+    std::array<std::uint16_t, 8> c{0, 32768, 16384, 16000, 12000, 30000, 28000, 0};
     CHECK(uw::good(uw::Ms5837::compensate(c, 4194304, 7680000, out)));
     CHECK(out.temperature_centi_c == 2000);
-    CHECK(out.pressure_pa == 1310720);
+    CHECK(out.pressure_pa == 65536);
     CHECK(std::fabs(uw::Ms5837::depth_m(111103, 101325) - 1.f) < 0.001f);
     CHECK(uw::Ms5837::compensate(c, 0, 7680000, out) == uw::Status::invalid);
-    // Independent floating-point reference exercises both cold correction branches.
+    // Independent floating-point reference exercises low-temperature and >=20C branches.
     for (auto d2 : {6500000u, 7500000u, 8500000u}) {
         CHECK(uw::good(uw::Ms5837::compensate(c, 4194304, d2, out)));
         const long double dt = static_cast<long double>(d2) - c[5] * 256.L;
         const auto temp = 2000.L + dt * c[6] / 8388608.L;
         long double ti{}, oi{}, si{};
-        const auto delta = temp - 2000;
         if (temp < 2000) {
-            ti = 3 * dt * dt / 8589934592.L;
-            oi = 3 * delta * delta / 2;
-            si = 5 * delta * delta / 8;
-            if (temp < -1500) {
-                oi += 7 * (temp + 1500) * (temp + 1500);
-                si += 4 * (temp + 1500) * (temp + 1500);
-            }
-        } else {
-            ti = 2 * dt * dt / 137438953472.L;
-            oi = delta * delta / 16;
+            const auto delta = temp - 2000;
+            ti = 11 * dt * dt / 34359738368.L;
+            oi = 31 * delta * delta / 8;
+            si = 63 * delta * delta / 32;
         }
-        const auto sens = c[1] * 32768.L + c[3] * dt / 256 - si;
-        const auto off = c[2] * 65536.L + c[4] * dt / 128 - oi;
-        const auto pa = (4194304.L * sens / 2097152 - off) / 8192 * 10;
-        CHECK(std::fabs(pa - out.pressure_pa) < 100);
+        const auto sens = c[1] * 65536.L + c[3] * dt / 128 - si;
+        const auto off = c[2] * 131072.L + c[4] * dt / 64 - oi;
+        const auto pa = (4194304.L * sens / 2097152 - off) / 32768;
+        CHECK(std::fabs(pa - out.pressure_pa) < 5);
         CHECK(std::fabs(temp - ti - out.temperature_centi_c) < 2);
     }
     const auto crc = uw::Ms5837::crc4(c);
@@ -85,7 +84,7 @@ void test_pressure() {
     CHECK(uw::Ms5837::crc4(c) == (c[0] >> 12));
     c[1] ^= 1;
     CHECK(uw::Ms5837::crc4(c) != (c[0] >> 12));
-    pass("30BA units/temperature compensation, CRC4 corruption, depth");
+    pass("02BA01 units/temperature compensation, CRC4 corruption, depth");
 }
 void test_flash() {
     FakeClock clock;

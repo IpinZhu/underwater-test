@@ -32,17 +32,15 @@ def div(a: int, b: int) -> int:
 def compensate(c: tuple[int, ...], d1: int, d2: int) -> tuple[int, int]:
     dt = d2 - c[5] * 256
     temp = 2000 + div(dt * c[6], 8388608)
-    sens = c[1] * 32768 + div(c[3] * dt, 256)
-    off = c[2] * 65536 + div(c[4] * dt, 128)
-    delta = temp - 2000
+    sens = c[1] * 65536 + div(c[3] * dt, 128)
+    off = c[2] * 131072 + div(c[4] * dt, 64)
+    ti = oi = si = 0
     if temp < 2000:
-        ti, oi, si = div(3 * dt * dt, 8589934592), div(3 * delta * delta, 2), div(5 * delta * delta, 8)
-        if temp < -1500:
-            oi += 7 * (temp + 1500) ** 2
-            si += 4 * (temp + 1500) ** 2
-    else:
-        ti, oi, si = div(2 * dt * dt, 137438953472), div(delta * delta, 16), 0
-    return div(div(d1 * (sens - si), 2097152) - (off - oi), 8192) * 10, temp - ti
+        delta = temp - 2000
+        ti = div(11 * dt * dt, 34359738368)
+        oi = div(31 * delta * delta, 8)
+        si = div(63 * delta * delta, 32)
+    return div(div(d1 * (sens - si), 2097152) - (off - oi), 32768), temp - ti
 
 def valid(page: bytes) -> bool:
     if len(page) != PAGE or struct.unpack_from("<I", page)[0] != MAGIC or page[4] != 1 or page[5] > 2:

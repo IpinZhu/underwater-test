@@ -14,10 +14,10 @@
 | --- | --- |
 | `crates/host-transport` | 通用串口/TCP/UDP/HID/BLE 链路，原样复用，不解释 ZJC 协议 |
 | `crates/zjc-log` | UWPG v1 页校验、解码、CSV、视图降采样、模拟日志 |
-| `crates/zjc-device` | 文本命令协议、超时与故障处置、分块下载、配置回读、模拟设备 |
-| `src-tauri/src/lib.rs` | 薄 Tauri 桥：会话锁、取消、原始日志缓存、CSV/原始文件保存 |
+| `crates/zjc-device` | 文本命令协议、超时与故障处置、分块下载、配置回读（仅 USB 转串口） |
+| `src-tauri/src/lib.rs` | 薄 Tauri 桥：会话锁、取消、原始日志缓存、自动下载落盘、CSV/原始文件保存 |
 | `src-tauri/src/run_log.rs` | 桌面运行日志文件（可执行文件同级 `logs/`，失败回退 `app_log_dir()`）及 `log_file_path`/`append_log`/`open_log_folder` 命令 |
-| `src/api.ts` | 类型化调用与浏览器模拟环境（含桌面运行日志命令 `logApi`） |
+| `src/api.ts` | 类型化 Tauri 调用（含桌面运行日志命令 `logApi`） |
 | `src/useRunLog.ts` | 最近 200 条操作日志列表与桌面运行日志写入/目录打开 |
 | `src/App.vue`、`src/SignalChart.vue` | 工作台、参数页、曲线/表格/PNG |
 | `src/AnalysisPanel.vue`、`src/analysis/` | 离线分析 UI、工作线程、完整输入、地磁校准、滤波、姿态解算与导出；算法见 [docs/analysis.md](docs/analysis.md) |
@@ -48,7 +48,7 @@ Rust DTO 使用 camelCase 输出到 TypeScript。修改字段时同步 `zjc-log`
 - `zjc-log` 校验 magic、版本、长度、CRC32、尾标记；坏页计数并警告，不静默丢弃。
 - 曲线每通道最多 2000 点并保留桶内极值；表格最多 200 行；CSV 必须导出所选会话全部有效记录，不受显示范围或降采样影响。
 - 多会话时间轴互相独立，不能拼接。UWCFG002新增UTC锚点仅在本次启动已校时时有效，UWCFG001或未校时不推测绝对时间；LSI/串口延迟使UTC不适于精密同步。锚点在元数据偏移52～59（Unix毫秒），偏移60为有效标志；CSV在原有16列后追加`utc_ms`、`utc_iso`，异常下溢时保留原time_us但不生成UTC。已知 start 边界 uint32 下溢必须保留并告警，不能为了图表好看过滤。
-- 压力/温度/深度依赖会话元数据和 30BA 校准；缺失时只保留 D1/D2，不猜单位。
+- 压力/温度/深度依赖会话元数据和 02BA01 校准；缺失时只保留 D1/D2，不猜单位。
 - IMU分析使用通用标签；原生坐标的默认轴映射仅是候选，尚未实板验证，界面和文档不得声称已完成板坐标映射。
 - Python及Rust按会话有效量程换算IMU数据，支持当前16 g及有效旧24 g；缺少或无效量程保留原始值，不猜物理单位。UWPG/UWCFG002布局未因迁移改变。
 - 分析使用所选会话完整有效记录，经内部 `UWAI v1` 二进制 IPC 送入工作线程，不得用绘图/预览数据代替。分析 CSV 是独立格式，不修改原始 CSV；未知单位不猜测，排除项必须计数，源文件保持不变。

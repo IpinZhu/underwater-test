@@ -120,20 +120,24 @@ fn mixed_24g_and_16g_sessions_use_their_own_range_in_all_consumers() {
 
 #[test]
 fn pressure_compensation_and_depth_match_reference() {
+    // Official TE Connectivity MS5837-02BA01 datasheet calculation example.
+    let ds = [0, 46372, 43981, 29059, 27842, 31553, 28165, 0];
+    assert_eq!(pressure(&ds, 6465444, 8077636), (110002.0, 20.0));
+
     let c = [0, 32768, 16384, 16000, 12000, 30000, 28000, 0];
-    assert_eq!(pressure(&c, 4194304, 7680000), (1310720.0, 20.0));
-    assert_eq!(pressure(&c, 4194304, 6500000), (1270200.0, -24.24));
-    assert_eq!(pressure(&c, 4194304, 7500000), (1303960.0, 13.89));
-    assert_eq!(pressure(&c, 4194304, 8500000), (1342570.0, 47.28));
+    assert_eq!(pressure(&c, 4194304, 7680000), (65536.0, 20.0));
+    assert_eq!(pressure(&c, 4194304, 6500000), (63255.0, -23.83));
+    assert_eq!(pressure(&c, 4194304, 7500000), (65191.0, 13.90));
+    assert_eq!(pressure(&c, 4194304, 8500000), (67100.0, 47.37));
     let mut log = metadata(1, 24, 2000).to_vec();
-    log.extend(make_page(1, 1, 1, &pressure_record(4194304, 7680000), 1));
+    log.extend(make_page(1, 1, 1, &pressure_record(5_600_000, 7680000), 1));
     let view = decode(&log, 997.0, None).unwrap();
     let row = &view.preview[0];
-    assert_eq!(row.d1, Some(4194304));
+    assert_eq!(row.d1, Some(5_600_000));
     assert_eq!(row.d2, Some(7680000));
-    assert_eq!(row.pressure_pa, Some(1310720.0));
+    assert_eq!(row.pressure_pa, Some(109464.0));
     assert_eq!(row.temperature_c, Some(20.0));
-    assert!((row.depth_m.unwrap() - (1310720.0 - 101325.0) / (997.0 * 9.80665)).abs() < 1e-9);
+    assert!((row.depth_m.unwrap() - (109464.0 - 101325.0) / (997.0 * 9.80665)).abs() < 1e-9);
     let lower_density = decode(&log, 900.0, None).unwrap();
     assert!(lower_density.preview[0].depth_m.unwrap() > row.depth_m.unwrap());
 }
@@ -579,14 +583,14 @@ fn index_sessions_tracks_ranges_records_utc_and_completeness() {
 #[test]
 fn depth_series_preserves_full_valid_pressure_points_and_filters_invalid_records() {
     let mut bytes = metadata(1, 16, 2000).to_vec();
-    let mut overflow_pressure = pressure_record(2_280_000, 7_680_000);
+    let mut overflow_pressure = pressure_record(5_600_000, 7_680_000);
     overflow_pressure[2..6].copy_from_slice(&700_000_000u32.to_le_bytes());
-    let mut p2 = pressure_record(2_310_000, 7_680_000);
+    let mut p2 = pressure_record(5_920_000, 7_680_000);
     p2[2..6].copy_from_slice(&500_000u32.to_le_bytes());
     let invalid_zero = pressure_record(0, 7_680_000);
     let records = [
         p2,
-        pressure_record(2_280_000, 7_680_000),
+        pressure_record(5_600_000, 7_680_000),
         overflow_pressure,
         invalid_zero,
     ]

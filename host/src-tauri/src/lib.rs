@@ -72,18 +72,14 @@ async fn discover() -> Result<Vec<host_transport::Endpoint>> {
         .map_err(|e| e.to_string())
 }
 #[tauri::command]
-async fn connect_device(
-    port: String,
-    simulated: bool,
-    state: State<'_, AppState>,
-) -> Result<Connection> {
+async fn connect_device(port: String, state: State<'_, AppState>) -> Result<Connection> {
     let mut cancel = state.cancel.subscribe();
     let mut guard = state.device.lock().await;
     if guard.is_some() {
         return Err("请先断开当前设备".into());
     }
     let (device, info) = tokio::select! {
-        result = Device::connect(&port, simulated) => result?,
+        result = Device::connect(&port) => result?,
         _ = cancel.changed() => return Err("连接已取消".into()),
     };
     *guard = Some(device);
@@ -288,15 +284,9 @@ fn save_raw_in_dir(dir: &Path, stem: &str, data: &[u8]) -> std::io::Result<PathB
         "同名文件数量超限",
     ))
 }
-fn auto_save_raw(
-    dirs: &[PathBuf],
-    data: &[u8],
-    session_ids: Option<&[u32]>,
-    simulated: bool,
-) -> Result<PathBuf> {
-    let prefix = if simulated { "zjc-sim" } else { "zjc-log" };
+fn auto_save_raw(dirs: &[PathBuf], data: &[u8], session_ids: Option<&[u32]>) -> Result<PathBuf> {
     let stem = format!(
-        "{prefix}-{}-{}",
+        "zjc-log-{}-{}",
         Local::now().format("%Y%m%d-%H%M%S"),
         download_scope_tag(session_ids)
     );
@@ -338,10 +328,9 @@ async fn download_log(
     state: State<'_, AppState>,
 ) -> Result<DownloadResult> {
     let mut cancel = state.cancel.subscribe();
-    let (data, simulated) = {
+    let data = {
         let mut guard = state.device.lock().await;
         let device = guard.as_mut().ok_or("设备未连接；请重新连接")?;
-        let simulated = matches!(device, Device::Simulated(_));
         let progress_cb = |received, total| {
             let _ = on_progress.send(Progress { received, total });
         };
@@ -355,7 +344,7 @@ async fn download_log(
             _ = cancel.changed() => Err("下载已取消，串口已关闭；设备可能仍在发送当前块，请等待一秒后重新连接".into()),
         };
         match result {
-            Ok(data) => (data, simulated),
+            Ok(data) => data,
             Err(e) => {
                 if let Some(device) = guard.take() {
                     device.close().await;
@@ -372,11 +361,10 @@ async fn download_log(
     state.store(data.clone())?;
     let dirs = download_candidates(&app);
     let ids_for_name = session_ids.clone();
-    let save_outcome = tokio::task::spawn_blocking(move || {
-        auto_save_raw(&dirs, &data, ids_for_name.as_deref(), simulated)
-    })
-    .await
-    .map_err(|e| e.to_string())?;
+    let save_outcome =
+        tokio::task::spawn_blocking(move || auto_save_raw(&dirs, &data, ids_for_name.as_deref()))
+            .await
+            .map_err(|e| e.to_string())?;
     let (saved_path, save_warning) = match save_outcome {
         Ok(path) => {
             if let Some(parent) = path.parent() {
@@ -544,7 +532,7 @@ mod tests {
         let dir = root.join("downloads");
         let payload = b"UWPG\x01\x00test-raw-payload";
 
-        let first = auto_save_raw(std::slice::from_ref(&dir), payload, Some(&[2]), false).unwrap();
+        let first = auto_save_raw(std::slice::from_ref(&dir), payload, Some(&[2])).unwrap();
         assert!(first.file_name().unwrap().to_string_lossy().contains("-s2"));
         assert!(first
             .file_name()
@@ -553,26 +541,25 @@ mod tests {
             .starts_with("zjc-log-"));
         assert_eq!(fs::read(&first).unwrap(), payload);
 
-        let second = auto_save_raw(std::slice::from_ref(&dir), payload, Some(&[2]), false).unwrap();
+        let second = auto_save_raw(std::slice::from_ref(&dir), payload, Some(&[2])).unwrap();
         assert_ne!(first, second);
         assert_eq!(fs::read(&second).unwrap(), payload);
 
         // Regular file cannot be used as a directory -> falls back to second candidate.
         let fallback = root.join("fallback");
-        let sim_path =
-            auto_save_raw(&[first.clone(), fallback.clone()], payload, None, true).unwrap();
-        assert_eq!(sim_path.parent(), Some(fallback.as_path()));
-        assert!(sim_path
+        let all_path = auto_save_raw(&[first.clone(), fallback.clone()], payload, None).unwrap();
+        assert_eq!(all_path.parent(), Some(fallback.as_path()));
+        assert!(all_path
             .file_name()
             .unwrap()
             .to_string_lossy()
-            .starts_with("zjc-sim-"));
-        assert!(sim_path
+            .starts_with("zjc-log-"));
+        assert!(all_path
             .file_name()
             .unwrap()
             .to_string_lossy()
             .ends_with("-all.bin"));
-        assert_eq!(fs::read(&sim_path).unwrap(), payload);
+        assert_eq!(fs::read(&all_path).unwrap(), payload);
 
         fs::remove_dir_all(root).unwrap();
     }

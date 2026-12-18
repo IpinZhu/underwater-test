@@ -50,7 +50,7 @@ components/core/           状态、数据类型、CRC32、定长队列、坐标
 components/ports/          Clock/SpiDevice/I2cDevice/NorStorage接口
 components/icm42688/       IMU初始化、SPI协议、FIFO
 components/lis2mdl/        地磁计初始化与数据读取
-components/ms5837/         PROM/CRC4、转换状态机、30BA温度补偿
+components/ms5837/         PROM/CRC4、转换状态机、02BA01温度补偿
 components/w25q256/        四字节寻址、异步NOR编程/擦除
 components/recording/      页格式、缓存、读回验证、恢复
 components/console/        命令解析与输入边界
@@ -140,7 +140,7 @@ python -m unittest discover -s tests/python -v
 
 IMU使用硬件FIFO，每约2ms读取。应用队列容量1024条，NOR按256字节页异步写入并读回校验。FIFO样本时间由INT1快照或TIM2回退及标称周期回推；压力采用转换中点估计。日志标明估计时间，不作为已完成精密同步标定的数据。
 
-保存原生坐标，不猜测轴交换。AxisMap工具已提供，最终板坐标、地磁标定和姿态融合需另行验证。MS5837只实现30BA公式，不能直接用于02BA。
+保存原生坐标，不猜测轴交换。AxisMap工具已提供，最终板坐标、地磁标定和姿态融合需另行验证。MS5837只实现02BA01公式，不能直接用于30BA。
 
 ADC按名义VDDA=3.3V换算，测的是开关后的系统电压；外部供电时不等于电池电压。标称低于3.2V拒绝启动/停止，硬件电池保护仍必须独立有效。
 

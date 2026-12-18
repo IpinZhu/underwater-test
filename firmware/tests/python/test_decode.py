@@ -58,12 +58,13 @@ class DecodeTests(unittest.TestCase):
         meta = bytearray(64)
         meta[:8] = b"UWCFG001"
         struct.pack_into("<i", meta, 20, 101325)
-        c = (0, 32768, 16384, 16000, 12000, 30000, 28000, 0)
+        c = (0, 46372, 43981, 29059, 27842, 31553, 28165, 0)
         struct.pack_into("<8H", meta, 28, *c)
-        rec = struct.pack("<BBI", 4, 1, 100) + (4194304).to_bytes(3, "little") + (7680000).to_bytes(3, "little")
+        rec = struct.pack("<BBI", 4, 1, 100) + (6465444).to_bytes(3, "little") + (8077636).to_bytes(3, "little")
         rows = list(decoder.records(page(0, 1, meta) + page(1, 1, rec, 1)))
-        self.assertEqual(rows[0]["pressure_pa"], 1310720)
+        self.assertEqual(rows[0]["pressure_pa"], 110002)
         self.assertEqual(rows[0]["temperature_c"], 20)
+        self.assertEqual(decoder.compensate((0, 32768, 16384, 16000, 12000, 30000, 28000, 0), 4194304, 6500000), (63255, -2383))
     def test_crc_rejects_torn_page(self):
         p = bytearray(page(1, 1, b"", 0))
         self.assertTrue(decoder.valid(p))

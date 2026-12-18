@@ -217,7 +217,7 @@ unsigned extra_sensor_tests() {
         REQUIRE(uw::good(pressure.poll(value, fresh)));
         if (fresh) {
             ++samples;
-            REQUIRE(value.pressure_pa == 1310720);
+            REQUIRE(value.pressure_pa == 65536);
         }
         clock.now += 1000;
     }

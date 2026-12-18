@@ -11,7 +11,7 @@ import { validateCalibration } from './analysis/calibration';
 import { analysisCsv } from './analysis/engine';
 import { demoDepthSeries } from './analysis/descent';
 import './analysis.css';
-const props=defineProps<{loaded:boolean;sessions:number[];selectedSession:number|null;source:string;dark:boolean;simulated:boolean;connected:boolean;connectionSimulated:boolean;deviceBusy:boolean;density:number;surfacePa:number}>();
+const props=defineProps<{loaded:boolean;sessions:number[];selectedSession:number|null;source:string;dark:boolean;connected:boolean;deviceBusy:boolean;density:number;surfacePa:number}>();
 const emit=defineEmits<{openData:[];log:[message:string,level:LogLevel]}>();
 const mode=ref<'log'|'demo'>('log'),selected=ref(props.selectedSession??props.sessions.at(-1)??1),calibrationSession=ref(selected.value);
 const options=reactive<AnalysisOptions>(JSON.parse(JSON.stringify(DEFAULT_OPTIONS)));
@@ -72,7 +72,7 @@ async function execute(action:'analyze'|'fit'|'bias'){
       }
     };
     worker.onerror=event=>{if(id!==requestId)return;worker?.terminate();worker=undefined;busy.value='';inform('分析线程失败：'+event.message,true);};
-    worker.postMessage({id,action,buffer,demo:mode.value==='demo',simulated:props.simulated,options:config,calibration:calibration.value?JSON.parse(JSON.stringify(calibration.value)):null,from:action==='bias'?biasFrom.value:calFrom.value,to:action==='bias'?biasTo.value:calTo.value},buffer?[buffer]:[]);
+    worker.postMessage({id,action,buffer,demo:mode.value==='demo',simulated:mode.value==='demo',options:config,calibration:calibration.value?JSON.parse(JSON.stringify(calibration.value)):null,from:action==='bias'?biasFrom.value:calFrom.value,to:action==='bias'?biasTo.value:calTo.value},buffer?[buffer]:[]);
   }catch(e){if(id===requestId){busy.value='';inform(String(e),true);}}
 }
 async function importCalibration(event:Event){
@@ -103,7 +103,7 @@ const references=[{title:'ST DT0059：传感器椭球拟合校准',url:'https://
 <template>
   <div class="analysis-panel">
     <section class="card analysis-card">
-      <div class="analysis-heading"><div class="section-title"><Activity :size="19"/><strong>离线数据分析</strong><span class="subtle-tag">{{mode==='demo'?'合成验证':simulated?'模拟日志':'实验日志'}}</span></div><div class="button-row"><button class="secondary" :disabled="!!busy" @click="demo"><FlaskConical :size="16"/>载入合成验证示例</button><button v-if="mode==='demo'" class="text-button" :disabled="!!busy" @click="useLog">返回当前日志</button></div></div>
+      <div class="analysis-heading"><div class="section-title"><Activity :size="19"/><strong>离线数据分析</strong><span class="subtle-tag">{{mode==='demo'?'合成验证':'实验日志'}}</span></div><div class="button-row"><button class="secondary" :disabled="!!busy" @click="demo"><FlaskConical :size="16"/>载入合成验证示例</button><button v-if="mode==='demo'" class="text-button" :disabled="!!busy" @click="useLog">返回当前日志</button></div></div>
       <p class="analysis-description">{{sourceName}}。地磁计提供磁北约束，俯仰与横滚还需要加速度，动态姿态需结合陀螺；全部处理在本地进行。</p>
       <div v-if="!ready" class="analysis-empty"><span>先读取设备日志或打开本地日志，选择单个会话进行分析；也可使用合成示例验证算法。</span><button class="soft-button" @click="emit('openData')">前往数据读取</button></div>
       <fieldset :disabled="!!busy"><div class="analysis-fields">
@@ -115,7 +115,7 @@ const references=[{title:'ST DT0059：传感器椭球拟合校准',url:'https://
       <p class="analysis-description">按原始采样时间融合，输出频率只决定保留哪些姿态点。图表显示再降采样，CSV 保留所有选定输出点。</p>
     </section>
 
-    <DescentViewer :result="result" :depth-series="depthSeries" :dark="dark" :connected="connected" :connection-simulated="connectionSimulated" :device-busy="deviceBusy" :density="density" :surface-pa="surfacePa" :imu-map="(imuMap as unknown as AxisMap)" :mag-map="(magMap as unknown as AxisMap)" :calibration="calibration" :gyro-bias="(options.gyroBias as Vec3)" :stale="stale" @live-error="msg=>emit('log',msg,'error')"/>
+    <DescentViewer :result="result" :depth-series="depthSeries" :dark="dark" :connected="connected" :device-busy="deviceBusy" :density="density" :surface-pa="surfacePa" :imu-map="(imuMap as unknown as AxisMap)" :mag-map="(magMap as unknown as AxisMap)" :calibration="calibration" :gyro-bias="(options.gyroBias as Vec3)" :stale="stale" @live-error="msg=>emit('log',msg,'error')"/>
 
     <section class="card analysis-card">
       <div class="analysis-heading"><div class="section-title"><strong>1. 地磁硬铁 / 软铁校准</strong><HelpTip id="analysis-mag-help" label="地磁校准">需要同一设备在相同安装与磁环境下充分三维旋转。普通下落实验通常不具备完整校准覆盖。椭球校正只确定形状与偏置，不能仅凭这些数据确定绝对磁场强度或安装旋转。</HelpTip></div><div class="button-row"><button class="secondary" :disabled="!!busy" @click="calFile?.click()"><Upload :size="16"/>导入校准 JSON</button><button class="secondary" :disabled="!calibration||!!busy" @click="exportCalibration"><Download :size="16"/>导出校准 JSON</button></div></div>

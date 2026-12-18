@@ -18,7 +18,6 @@ const props = defineProps<{
   depthSeries: DepthSeries | null;
   dark: boolean;
   connected: boolean;
-  connectionSimulated: boolean;
   deviceBusy: boolean;
   density: number;
   surfacePa: number;
@@ -96,7 +95,7 @@ const depthAvailable = computed(() => {
 const statusTag = computed(() => {
   if (sourceMode.value === 'live') {
     if (!props.connected) return '未连接设备';
-    if (liveRunning.value) return props.connectionSimulated ? '模拟实时监测中' : '串口实时监测中';
+    if (liveRunning.value) return '串口实时监测中';
     return '联机就绪';
   }
   if (!props.result) return '等待姿态分析';
@@ -796,7 +795,7 @@ onUnmounted(() => {
         <span>先运行下方的“运行数据分析”（或载入合成验证示例），即可按时间轴 3D 回放下落深度与姿态。</span>
       </div>
       <div v-else-if="sourceMode === 'live' && !connected" class="descent-empty-overlay">
-        <span>请先在右侧连接设备或模拟器，再点击下方“开始实时监测”。</span>
+        <span>请先在右侧通过 USB 转串口连接设备，再点击下方“开始实时监测”。</span>
       </div>
     </div>
 
@@ -864,7 +863,7 @@ onUnmounted(() => {
         </span>
       </div>
       <p v-if="result && !depthAvailable" class="descent-note">
-        当前会话缺少有效压力/30BA 校准数据，长方体仅展示三维姿态，深度保持在 Z = 0 m。
+        当前会话缺少有效压力/02BA01 校准数据，长方体仅展示三维姿态，深度保持在 Z = 0 m。
       </p>
       <p v-else-if="result?.meta.simulated" class="descent-note">
         当前为模拟/合成数据演示（水密度 {{ density }} kg/m³），不代表真实设备实测深度或姿态。
@@ -877,7 +876,7 @@ onUnmounted(() => {
           class="soft-button"
           type="button"
           :disabled="!connected || deviceBusy"
-          :title="!connected ? '请先在右侧连接设备或模拟器' : deviceBusy ? '请等待当前设备操作完成' : ''"
+          :title="!connected ? '请先在右侧连接设备' : deviceBusy ? '请等待当前设备操作完成' : ''"
           @click="toggleLive"
         >
           <Pause v-if="liveRunning" :size="16" /><Radio v-else :size="16" />{{ liveRunning ? '停止实时监测' : '开始实时监测' }}

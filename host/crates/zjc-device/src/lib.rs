@@ -118,7 +118,6 @@ pub struct Connection {
     pub status: DeviceStatus,
     pub time_status: TimeStatus,
     pub sessions: SessionList,
-    pub simulated: bool,
 }
 #[derive(Serialize)]
 pub struct ControlResult {
@@ -496,129 +495,22 @@ impl Wire {
     }
 }
 
-pub struct Simulator {
-    parameters: Parameters,
-    status: DeviceStatus,
-    time_anchor: Option<(u64, Instant)>,
-    log: Vec<u8>,
-    started: Instant,
-}
-fn sim_rotate_inverse(roll: f64, pitch: f64, yaw: f64, v: [f64; 3]) -> [f64; 3] {
-    let (cr, sr) = (roll.cos(), roll.sin());
-    let (cp, sp) = (pitch.cos(), pitch.sin());
-    let (cy, sy) = (yaw.cos(), yaw.sin());
-    // R^T = Rx(-roll) * Ry(-pitch) * Rz(-yaw)
-    let x1 = cy * v[0] + sy * v[1];
-    let y1 = -sy * v[0] + cy * v[1];
-    let z1 = v[2];
-    let x2 = cp * x1 - sp * z1;
-    let y2 = y1;
-    let z2 = sp * x1 + cp * z1;
-    [x2, cr * y2 + sr * z2, -sr * y2 + cr * z2]
-}
-impl Simulator {
-    fn live_sensors(&self) -> SensorSnapshot {
-        let elapsed = self.started.elapsed().as_secs_f64();
-        let cycle = elapsed % 18.0;
-        let depth_m = if cycle < 2.0 {
-            0.0
-        } else if cycle < 13.0 {
-            let u = (cycle - 2.0) / 11.0;
-            4.5 * (0.5 - 0.5 * (std::f64::consts::PI * u).cos())
-        } else if cycle < 15.0 {
-            4.5
-        } else {
-            let u = (cycle - 15.0) / 3.0;
-            4.5 * (0.5 + 0.5 * (std::f64::consts::PI * u).cos())
-        };
-        let roll = 0.32 * (elapsed * 0.85).sin();
-        let pitch = 0.24 * (elapsed * 0.62).cos();
-        let yaw = (elapsed * 0.35) % (2.0 * std::f64::consts::PI);
-        let rd = 0.32 * 0.85 * (elapsed * 0.85).cos();
-        let pd = -0.24 * 0.62 * (elapsed * 0.62).sin();
-        let yd = 0.35;
-        let acc_g = sim_rotate_inverse(roll, pitch, yaw, [0.0, 0.0, 1.0]);
-        let rad2deg = 180.0 / std::f64::consts::PI;
-        let gyro_dps = [
-            (rd - yd * pitch.sin()) * rad2deg,
-            (pd * roll.cos() + yd * roll.sin() * pitch.cos()) * rad2deg,
-            (-pd * roll.sin() + yd * roll.cos() * pitch.cos()) * rad2deg,
-        ];
-        let mag_unified = sim_rotate_inverse(roll, pitch, yaw, [24.0, 0.0, -38.0]);
-        // Native LIS2MDL is left-handed (-X flips into unified +X under default [-1, 2, 3]).
-        let mag_ut = [-mag_unified[0], mag_unified[1], mag_unified[2]];
-        let to_raw = |val: f64, lsb: f64| -> i16 {
-            (val / lsb)
-                .round()
-                .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16
-        };
-        let acc_raw = acc_g.map(|v| to_raw(v, LIVE_ACCEL_G_PER_LSB));
-        let gyro_raw = gyro_dps.map(|v| to_raw(v, LIVE_GYRO_DPS_PER_LSB));
-        let mag_raw = mag_ut.map(|v| to_raw(v, LIVE_MAG_UT_PER_LSB));
-        let surface_pa = self.parameters.config.surface_pa;
-        let pressure_pa = surface_pa + (depth_m * 997.0 * 9.80665).round() as i32;
-        SensorSnapshot {
-            init_imu: 0,
-            init_mag: 0,
-            init_pressure: 0,
-            init_flash: 0,
-            read_acc: 0,
-            read_gyro: 0,
-            read_mag: 0,
-            acc_raw,
-            gyro_raw,
-            mag_raw,
-            acc_g: acc_raw.map(|v| f64::from(v) * LIVE_ACCEL_G_PER_LSB),
-            gyro_dps: gyro_raw.map(|v| f64::from(v) * LIVE_GYRO_DPS_PER_LSB),
-            mag_ut: mag_raw.map(|v| f64::from(v) * LIVE_MAG_UT_PER_LSB),
-            mag_fresh: true,
-            pressure_pa,
-            temperature_c: 21.4 - depth_m * 0.12,
-            surface_pa,
-            simulated: true,
-        }
-    }
-}
-pub enum Device {
-    Serial(Wire),
-    Simulated(Simulator),
-}
+pub struct Device(Wire);
 impl Device {
-    pub async fn connect(port: &str, simulated: bool) -> Result<(Self, Connection)> {
-        let mut device = if simulated {
-            let log = zjc_log::demo_log();
-            let end = log.len() as u32;
-            Self::Simulated(Simulator {
-                parameters: Parameters {
-                    config: Config::default(),
-                    persisted: false,
-                },
-                status: DeviceStatus {
-                    end,
-                    session: 2,
-                    ..Default::default()
-                },
-                time_anchor: None,
-                log,
-                started: Instant::now(),
-            })
-        } else {
-            if port.trim().is_empty() || port.len() > 256 {
-                return Err("请选择或输入串口".into());
-            }
-            let mut link = Link::serial(port, SERIAL_BAUD)
-                .await
-                .map_err(|e| format!("打开串口失败：{e}"))?;
-            // Discard stale bytes buffered by USB-UART/DAPLink before handshake.
-            while let Ok(Ok(_)) = timeout(Duration::from_millis(50), link.receive()).await {}
-            Self::Serial(Wire::new(link))
-        };
+    pub async fn connect(port: &str) -> Result<(Self, Connection)> {
+        if port.trim().is_empty() || port.len() > 256 {
+            return Err("请选择或输入串口".into());
+        }
+        let mut link = Link::serial(port, SERIAL_BAUD)
+            .await
+            .map_err(|e| format!("打开串口失败：{e}"))?;
+        // Discard stale bytes buffered by USB-UART/DAPLink before handshake.
+        while let Ok(Ok(_)) = timeout(Duration::from_millis(50), link.receive()).await {}
+        let mut device = Self(Wire::new(link));
         let result = async {
-            if let Self::Serial(wire) = &mut device {
-                let line = wire.exchange("info", "UWREC ", 120).await?;
-                if !line.starts_with("UWREC 1 ") || number(&line, "log_limit")? != LOG_LIMIT {
-                    return Err("设备型号、协议版本或 Flash 布局不匹配，请更新配套固件".into());
-                }
+            let line = device.0.exchange("info", "UWREC ", 120).await?;
+            if !line.starts_with("UWREC 1 ") || number(&line, "log_limit")? != LOG_LIMIT {
+                return Err("设备型号、协议版本或 Flash 布局不匹配，请更新配套固件".into());
             }
             let parameters = device.parameters().await?;
             let status = device.status().await?;
@@ -633,7 +525,6 @@ impl Device {
                 status,
                 time_status,
                 sessions,
-                simulated,
             })
         }
         .await;
@@ -646,28 +537,14 @@ impl Device {
         }
     }
     pub fn faulted(&self) -> bool {
-        matches!(self, Self::Serial(w) if w.faulted)
+        self.0.faulted
     }
     pub async fn close(self) {
-        if let Self::Serial(wire) = self {
-            let _ = wire.link.close().await;
-        }
+        let _ = self.0.link.close().await;
     }
     pub async fn time_status(&mut self) -> Result<TimeStatus> {
-        match self {
-            Self::Simulated(sim) => {
-                Ok(sim
-                    .time_anchor
-                    .map_or(TimeStatus::default(), |(utc_ms, at)| TimeStatus {
-                        valid: true,
-                        utc_ms: Some(utc_ms + at.elapsed().as_millis() as u64),
-                    }))
-            }
-            Self::Serial(wire) => {
-                let line = wire.exchange("time", "UWTIME ", 4).await?;
-                parse_time_status(&line).inspect_err(|_| wire.faulted = true)
-            }
-        }
+        let line = self.0.exchange("time", "UWTIME ", 4).await?;
+        parse_time_status(&line).inspect_err(|_| self.0.faulted = true)
     }
     pub async fn sync_time(&mut self) -> Result<TimeStatus> {
         self.require_idle().await?;
@@ -681,22 +558,18 @@ impl Device {
         if !(UTC_MIN_MS..UTC_MAX_MS_EXCLUSIVE).contains(&utc_ms) {
             return Err("主机 UTC 时间须位于 2020–2099 年，请先校准电脑时钟".into());
         }
-        match self {
-            Self::Simulated(sim) => sim.time_anchor = Some((utc_ms, Instant::now())),
-            Self::Serial(wire) => {
-                let line = wire
-                    .exchange(&format!("time set {utc_ms}"), "UWTIME ", 4)
-                    .await?;
-                let acknowledged = parse_time_status(&line).inspect_err(|_| wire.faulted = true)?;
-                if !acknowledged.valid
-                    || acknowledged
-                        .utc_ms
-                        .is_none_or(|actual| actual.abs_diff(utc_ms) > 3000)
-                {
-                    wire.faulted = true;
-                    return Err("设备 UTC 校准应答与主机时间不一致".into());
-                }
-            }
+        let line = self
+            .0
+            .exchange(&format!("time set {utc_ms}"), "UWTIME ", 4)
+            .await?;
+        let acknowledged = parse_time_status(&line).inspect_err(|_| self.0.faulted = true)?;
+        if !acknowledged.valid
+            || acknowledged
+                .utc_ms
+                .is_none_or(|actual| actual.abs_diff(utc_ms) > 3000)
+        {
+            self.0.faulted = true;
+            return Err("设备 UTC 校准应答与主机时间不一致".into());
         }
         let readback = self.time_status().await?;
         let now_ms = u64::try_from(
@@ -711,57 +584,39 @@ impl Device {
                 .utc_ms
                 .is_none_or(|actual| actual.abs_diff(now_ms) > 3000)
         {
-            if let Self::Serial(wire) = self {
-                wire.faulted = true;
-            }
+            self.0.faulted = true;
             return Err("设备 UTC 校准回读与主机时间不一致".into());
         }
         Ok(readback)
     }
     pub async fn parameters(&mut self) -> Result<Parameters> {
-        match self {
-            Self::Simulated(sim) => Ok(sim.parameters),
-            Self::Serial(wire) => {
-                let line = wire.exchange("config", "UWCONFIG ", 4).await?;
-                let result = parse_parameters(&line);
-                match result {
-                    Ok(params) => {
-                        wire.surface_pa = params.config.surface_pa;
-                        Ok(params)
-                    }
-                    Err(err) => {
-                        wire.faulted = true;
-                        Err(err)
-                    }
-                }
+        let line = self.0.exchange("config", "UWCONFIG ", 4).await?;
+        match parse_parameters(&line) {
+            Ok(params) => {
+                self.0.surface_pa = params.config.surface_pa;
+                Ok(params)
+            }
+            Err(err) => {
+                self.0.faulted = true;
+                Err(err)
             }
         }
     }
     pub async fn sensors(&mut self) -> Result<SensorSnapshot> {
-        match self {
-            Self::Simulated(sim) => Ok(sim.live_sensors()),
-            Self::Serial(wire) => {
-                let line = wire.exchange("sensors", "init ", 2).await?;
-                let result = parse_sensors(&line, wire.surface_pa);
-                if result.is_err() {
-                    wire.faulted = true;
-                }
-                result
-            }
+        let line = self.0.exchange("sensors", "init ", 2).await?;
+        let result = parse_sensors(&line, self.0.surface_pa);
+        if result.is_err() {
+            self.0.faulted = true;
         }
+        result
     }
     pub async fn status(&mut self) -> Result<DeviceStatus> {
-        match self {
-            Self::Simulated(sim) => Ok(sim.status.clone()),
-            Self::Serial(wire) => {
-                let line = wire.exchange("status", "state=", 4).await?;
-                let result = parse_status(&line);
-                if result.is_err() {
-                    wire.faulted = true;
-                }
-                result
-            }
+        let line = self.0.exchange("status", "state=", 4).await?;
+        let result = parse_status(&line);
+        if result.is_err() {
+            self.0.faulted = true;
         }
+        result
     }
     async fn require_idle(&mut self) -> Result<()> {
         if self.status().await?.state != "idle" {
@@ -772,36 +627,27 @@ impl Device {
     pub async fn write(&mut self, config: Config) -> Result<Parameters> {
         config.validate()?;
         self.require_idle().await?;
-        match self {
-            Self::Simulated(sim) => {
-                sim.parameters.config = config;
-                sim.parameters.persisted = false;
-            }
-            Self::Serial(wire) => {
-                let line = wire
-                    .exchange(
-                        &format!(
-                            "config set {} {} {}",
-                            config.duration_s,
-                            u8::from(config.autostart),
-                            config.surface_pa
-                        ),
-                        "UWCONFIG ",
-                        4,
-                    )
-                    .await?;
-                let acknowledged = parse_parameters(&line).inspect_err(|_| wire.faulted = true)?;
-                if acknowledged.config != config {
-                    wire.faulted = true;
-                    return Err("配置写入应答不一致".into());
-                }
-            }
+        let line = self
+            .0
+            .exchange(
+                &format!(
+                    "config set {} {} {}",
+                    config.duration_s,
+                    u8::from(config.autostart),
+                    config.surface_pa
+                ),
+                "UWCONFIG ",
+                4,
+            )
+            .await?;
+        let acknowledged = parse_parameters(&line).inspect_err(|_| self.0.faulted = true)?;
+        if acknowledged.config != config {
+            self.0.faulted = true;
+            return Err("配置写入应答不一致".into());
         }
         let readback = self.parameters().await?;
         if readback.config != config {
-            if let Self::Serial(wire) = self {
-                wire.faulted = true;
-            }
+            self.0.faulted = true;
             return Err("配置回读不一致，请重新读取".into());
         }
         Ok(readback)
@@ -809,22 +655,15 @@ impl Device {
     pub async fn save(&mut self) -> Result<Parameters> {
         self.require_idle().await?;
         let before = self.parameters().await?;
-        match self {
-            Self::Simulated(sim) => sim.parameters.persisted = true,
-            Self::Serial(wire) => {
-                let line = wire.exchange("config save", "UWCONFIG ", 6).await?;
-                let acknowledged = parse_parameters(&line).inspect_err(|_| wire.faulted = true)?;
-                if !acknowledged.persisted || acknowledged.config != before.config {
-                    wire.faulted = true;
-                    return Err("设备未确认配置已保存".into());
-                }
-            }
+        let line = self.0.exchange("config save", "UWCONFIG ", 6).await?;
+        let acknowledged = parse_parameters(&line).inspect_err(|_| self.0.faulted = true)?;
+        if !acknowledged.persisted || acknowledged.config != before.config {
+            self.0.faulted = true;
+            return Err("设备未确认配置已保存".into());
         }
         let after = self.parameters().await?;
         if after.config != before.config || !after.persisted {
-            if let Self::Serial(wire) = self {
-                wire.faulted = true;
-            }
+            self.0.faulted = true;
             return Err("保存后的配置回读校验失败".into());
         }
         Ok(after)
@@ -836,23 +675,7 @@ impl Device {
         if action != "stop" {
             self.require_idle().await?;
         }
-        let message = match self {
-            Self::Simulated(sim) => {
-                match action {
-                    "start" => {
-                        sim.status.state = "recording/draining".into();
-                        sim.status.session += 1;
-                    }
-                    "stop" => sim.status.state = "idle".into(),
-                    _ => {
-                        sim.parameters.config.surface_pa = 101325;
-                        sim.parameters.persisted = false;
-                    }
-                }
-                format!("模拟操作 {action} 已完成；不控制真实硬件")
-            }
-            Self::Serial(wire) => wire.exchange(action, "OK ", 4).await?,
-        };
+        let message = self.0.exchange(action, "OK ", 4).await?;
         Ok(ControlResult {
             message,
             status: self.status().await?,
@@ -861,23 +684,7 @@ impl Device {
     }
     pub async fn list_sessions(&mut self) -> Result<SessionList> {
         self.require_idle().await?;
-        match self {
-            Self::Simulated(sim) => Ok(SessionList {
-                sessions: zjc_log::index_sessions(&sim.log)
-                    .into_iter()
-                    .map(|s| DeviceSession {
-                        id: s.id,
-                        start: s.start,
-                        end: s.end,
-                        records: s.records,
-                        complete: s.complete,
-                        utc_ms: s.utc_ms,
-                    })
-                    .collect(),
-                truncated: false,
-            }),
-            Self::Serial(wire) => wire.read_sessions().await,
-        }
+        self.0.read_sessions().await
     }
     pub async fn download(&mut self, progress: impl FnMut(usize, usize)) -> Result<Vec<u8>> {
         self.download_ranges(None, progress).await
@@ -944,106 +751,70 @@ impl Device {
         };
         let total: usize = plan.iter().map(|r| (r.end - r.start) as usize).sum();
         progress(0, total);
-        match self {
-            Self::Simulated(sim) => {
-                let mut data = Vec::with_capacity(total);
-                for range in &plan {
-                    let start = range.start as usize;
-                    let end = (range.end as usize).min(sim.log.len());
-                    if start < end {
-                        data.extend_from_slice(&sim.log[start..end]);
-                    }
+        let mut data = Vec::with_capacity(total);
+        for range in &plan {
+            let mut address = range.start;
+            while address < range.end {
+                let size = CHUNK.min(range.end - address);
+                let line = self
+                    .0
+                    .exchange(&format!("dump {address} {size}"), "UWDUMP ", 4)
+                    .await?;
+                let expected = format!("UWDUMP {address} {size}");
+                if line != expected {
+                    self.0.faulted = true;
+                    return Err("日志块地址或长度不匹配".into());
                 }
+                data.extend(self.0.binary(size as usize).await?);
+                address += size;
                 progress(data.len(), total);
-                Ok(data)
-            }
-            Self::Serial(wire) => {
-                let mut data = Vec::with_capacity(total);
-                for range in &plan {
-                    let mut address = range.start;
-                    while address < range.end {
-                        let size = CHUNK.min(range.end - address);
-                        let line = wire
-                            .exchange(&format!("dump {address} {size}"), "UWDUMP ", 4)
-                            .await?;
-                        let expected = format!("UWDUMP {address} {size}");
-                        if line != expected {
-                            wire.faulted = true;
-                            return Err("日志块地址或长度不匹配".into());
-                        }
-                        data.extend(wire.binary(size as usize).await?);
-                        address += size;
-                        progress(data.len(), total);
-                    }
-                }
-                Ok(data)
             }
         }
+        Ok(data)
     }
     pub async fn clear_logs(
         &mut self,
         mut progress: impl FnMut(usize, usize),
     ) -> Result<DeviceStatus> {
         self.require_idle().await?;
-        match self {
-            Self::Simulated(sim) => {
-                let total = sim.log.len();
-                progress(0, total);
-                sim.log.clear();
-                sim.status.end = 0;
-                sim.status.session = 0;
-                sim.status.committed = 0;
-                sim.status.queued = 0;
-                sim.status.dropped = 0;
-                sim.status.fifo_loss = 0;
-                sim.status.io_errors = 0;
-                sim.status.error = 0;
-                progress(total, total);
-                Ok(sim.status.clone())
-            }
-            Self::Serial(wire) => {
-                let ack = wire.exchange("clear YES", "UWCLEAR ", 6).await?;
-                let total = parse_clear_ack(&ack).inspect_err(|_| wire.faulted = true)?;
-                progress(0, total as usize);
-                if total > 0 {
-                    let deadline = Instant::now() + Duration::from_secs(300);
-                    loop {
-                        let line = wire.exchange("status", "state=", 6).await?;
-                        let st = parse_status(&line).inspect_err(|_| wire.faulted = true)?;
-                        match st.state.as_str() {
-                            "erasing" => {
-                                let erased = (total as usize).saturating_sub(st.end as usize);
-                                progress(erased, total as usize);
-                                if Instant::now() >= deadline {
-                                    wire.faulted = true;
-                                    return Err("清空设备数据超时；请检查供电后重新连接".into());
-                                }
-                                tokio::time::sleep(Duration::from_millis(250)).await;
-                            }
-                            "idle" => {
-                                if st.error != 0 || st.end != 0 {
-                                    return Err(
-                                        "设备数据清空未完成或存储发生错误，请检查设备状态".into()
-                                    );
-                                }
-                                progress(total as usize, total as usize);
-                                return Ok(st);
-                            }
-                            _ => {
-                                wire.faulted = true;
-                                return Err("清空期间设备返回异常状态".into());
-                            }
+        let ack = self.0.exchange("clear YES", "UWCLEAR ", 6).await?;
+        let total = parse_clear_ack(&ack).inspect_err(|_| self.0.faulted = true)?;
+        progress(0, total as usize);
+        if total > 0 {
+            let deadline = Instant::now() + Duration::from_secs(300);
+            loop {
+                let line = self.0.exchange("status", "state=", 6).await?;
+                let st = parse_status(&line).inspect_err(|_| self.0.faulted = true)?;
+                match st.state.as_str() {
+                    "erasing" => {
+                        let erased = (total as usize).saturating_sub(st.end as usize);
+                        progress(erased, total as usize);
+                        if Instant::now() >= deadline {
+                            self.0.faulted = true;
+                            return Err("清空设备数据超时；请检查供电后重新连接".into());
                         }
+                        tokio::time::sleep(Duration::from_millis(250)).await;
                     }
-                } else {
-                    let line = wire.exchange("status", "state=", 4).await?;
-                    let st = parse_status(&line).inspect_err(|_| wire.faulted = true)?;
-                    if st.state != "idle" || st.error != 0 || st.end != 0 {
-                        return Err("设备未处于已清空的空闲状态".into());
+                    "idle" => {
+                        if st.error != 0 || st.end != 0 {
+                            return Err("设备数据清空未完成或存储发生错误，请检查设备状态".into());
+                        }
+                        progress(total as usize, total as usize);
+                        return Ok(st);
                     }
-                    Ok(st)
+                    _ => {
+                        self.0.faulted = true;
+                        return Err("清空期间设备返回异常状态".into());
+                    }
                 }
             }
+        } else {
+            let line = self.0.exchange("status", "state=", 4).await?;
+            let st = parse_status(&line).inspect_err(|_| self.0.faulted = true)?;
+            if st.state != "idle" || st.error != 0 || st.end != 0 {
+                return Err("设备未处于已清空的空闲状态".into());
+            }
+            Ok(st)
         }
     }
 }
@@ -1116,19 +887,6 @@ mod tests {
         }
     }
     #[tokio::test]
-    async fn simulator_time_is_explicit_and_idle_only() {
-        let (mut device, info) = Device::connect("", true).await.unwrap();
-        assert_eq!(info.time_status, TimeStatus::default());
-        let calibrated = device.sync_time().await.unwrap();
-        assert!(calibrated.valid && calibrated.utc_ms.is_some());
-        device.control("start").await.unwrap();
-        assert!(device.sync_time().await.is_err());
-        device.control("stop").await.unwrap();
-        device.close().await;
-        let (_, reconnect) = Device::connect("", true).await.unwrap();
-        assert_eq!(reconnect.time_status, TimeStatus::default());
-    }
-    #[tokio::test]
     async fn serial_time_set_is_checked_with_independent_readback() {
         use tokio::io::{AsyncBufReadExt, BufReader};
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1162,7 +920,7 @@ mod tests {
                 }
             }
         });
-        let mut device = Device::Serial(Wire::new(Link::tcp(&address.to_string()).await.unwrap()));
+        let mut device = Device(Wire::new(Link::tcp(&address.to_string()).await.unwrap()));
         assert!(device.sync_time().await.is_err());
         assert!(device.faulted());
         device.close().await;
@@ -1188,7 +946,7 @@ mod tests {
                 .await
                 .unwrap();
         });
-        let mut device = Device::Serial(Wire::new(Link::tcp(&address.to_string()).await.unwrap()));
+        let mut device = Device(Wire::new(Link::tcp(&address.to_string()).await.unwrap()));
         assert!(device.sync_time().await.is_err());
         assert!(device.faulted());
         device.close().await;
@@ -1222,7 +980,7 @@ mod tests {
             assert_eq!(line, "time\n");
             writer.write_all(response.as_bytes()).await.unwrap();
         });
-        let mut device = Device::Serial(Wire::new(Link::tcp(&address.to_string()).await.unwrap()));
+        let mut device = Device(Wire::new(Link::tcp(&address.to_string()).await.unwrap()));
         assert!(device.sync_time().await.unwrap().valid);
         assert!(!device.faulted());
         device.close().await;
@@ -1275,23 +1033,6 @@ mod tests {
         assert!(wire.exchange("config", "UWCONFIG ", 1).await.is_err());
         assert!(wire.faulted);
         server.await.unwrap();
-    }
-    #[tokio::test]
-    async fn simulator_configuration_and_recording() {
-        let (mut device, info) = Device::connect("", true).await.unwrap();
-        assert!(info.simulated);
-        let config = Config {
-            duration_s: 12,
-            ..Default::default()
-        };
-        assert_eq!(device.write(config).await.unwrap().config, config);
-        assert!(device.save().await.unwrap().persisted);
-        device.control("start").await.unwrap();
-        assert!(device.write(Config::default()).await.is_err());
-        assert!(device.download(|_, _| {}).await.is_err());
-        device.control("stop").await.unwrap();
-        let bytes = device.download(|_, _| {}).await.unwrap();
-        assert!(!bytes.is_empty());
     }
     #[tokio::test]
     async fn real_protocol_configuration_readback_and_chunked_dump() {
@@ -1358,7 +1099,7 @@ mod tests {
                 }
             }
         });
-        let mut device = Device::Serial(Wire::new(Link::tcp(&address.to_string()).await.unwrap()));
+        let mut device = Device(Wire::new(Link::tcp(&address.to_string()).await.unwrap()));
         let config = Config {
             duration_s: 123,
             autostart: true,
@@ -1458,41 +1199,6 @@ mod tests {
         assert_eq!(parse_clear_ack("UWCLEAR 1 bytes=4096").unwrap(), 4096);
         assert!(parse_clear_ack("UWCLEAR 1 bytes=256").is_err());
         assert!(parse_clear_ack("UWCLEAR 2 bytes=4096").is_err());
-    }
-    #[tokio::test]
-    async fn simulator_selective_download_and_clear_preserves_config() {
-        let (mut device, info) = Device::connect("", true).await.unwrap();
-        assert_eq!(info.sessions.sessions.len(), 2);
-        let s2 = &info.sessions.sessions[1];
-        let only_s2 = device.download_sessions(&[s2.id], |_, _| {}).await.unwrap();
-        assert_eq!(only_s2.len(), (s2.end - s2.start) as usize);
-        let view = zjc_log::decode(&only_s2, 997.0, None).unwrap();
-        assert_eq!(view.sessions, vec![2]);
-
-        let custom = Config {
-            duration_s: 90,
-            autostart: true,
-            surface_pa: 100500,
-        };
-        device.write(custom).await.unwrap();
-        device.save().await.unwrap();
-
-        let mut progress_steps = Vec::new();
-        let after = device
-            .clear_logs(|done, total| progress_steps.push((done, total)))
-            .await
-            .unwrap();
-        assert_eq!(after.end, 0);
-        assert_eq!(after.session, 0);
-        assert_eq!(
-            progress_steps.last().unwrap().0,
-            progress_steps.last().unwrap().1
-        );
-        assert!(device.list_sessions().await.unwrap().sessions.is_empty());
-        // Config must remain persisted after log clear.
-        let params = device.parameters().await.unwrap();
-        assert_eq!(params.config, custom);
-        assert!(params.persisted);
     }
     #[tokio::test]
     async fn real_protocol_selective_session_download_and_clear() {
@@ -1603,7 +1309,7 @@ mod tests {
             dump_addresses
         });
 
-        let mut device = Device::Serial(Wire::new(Link::tcp(&address.to_string()).await.unwrap()));
+        let mut device = Device(Wire::new(Link::tcp(&address.to_string()).await.unwrap()));
         let sessions = device.list_sessions().await.unwrap();
         assert_eq!(sessions.sessions.len(), 2);
 
@@ -1674,15 +1380,8 @@ mod tests {
         }
     }
     #[tokio::test]
-    async fn serial_and_simulator_sensors_polling() {
+    async fn serial_sensors_polling() {
         use tokio::io::{AsyncBufReadExt, BufReader};
-        let (mut sim, _) = Device::connect("", true).await.unwrap();
-        let snap = sim.sensors().await.unwrap();
-        assert!(snap.simulated);
-        assert_eq!(snap.init_imu, 0);
-        assert!(snap.pressure_pa >= snap.surface_pa);
-        sim.close().await;
-
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -1704,7 +1403,7 @@ mod tests {
                 .await
                 .unwrap();
         });
-        let mut device = Device::Serial(Wire::new(Link::tcp(&address.to_string()).await.unwrap()));
+        let mut device = Device(Wire::new(Link::tcp(&address.to_string()).await.unwrap()));
         let live = device.sensors().await.unwrap();
         assert!(!live.simulated);
         assert_eq!(live.pressure_pa, 120900);

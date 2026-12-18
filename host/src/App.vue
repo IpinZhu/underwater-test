@@ -9,7 +9,7 @@ import { api, desktop, downloadText, LOG_CAPACITY_BYTES, MAX_LOG_BYTES, validate
 import { useRunLog } from './useRunLog';
 
 const tab = ref<'data' | 'parameters' | 'analysis'>('data');
-const dark = ref(false), connected = ref(false), simulated = ref(true), connectionSimulated = ref(true);
+const dark = ref(false), connected = ref(false);
 const port = ref(''), endpoints = ref<Endpoint[]>([]), busy = ref(''), cancelling = ref(false);
 const status = ref<DeviceStatus>(), timeStatus = ref<TimeStatus>(), view = ref<LogView>(), progress = ref<Progress>({ received: 0, total: 0 });
 const deviceSessions = ref<DeviceSession[]>([]), sessionsTruncated = ref(false), selectedDownloadIds = ref<number[]>([]), showClearConfirm = ref(false);
@@ -62,7 +62,7 @@ watch(connected, active => {
   if (active) statusPoller.start();
   else { statusPoller.stop(); lastStatusAt.value = 0; }
 });
-const source = ref(''), lastSavedPath = ref(''), datasetSimulated = ref(false), session = ref<number | null>(null), appliedSession = ref<number | null>(null), density = ref(997), appliedDensity = ref(997);
+const source = ref(''), lastSavedPath = ref(''), session = ref<number | null>(null), appliedSession = ref<number | null>(null), density = ref(997), appliedDensity = ref(997);
 const group = ref('acceleration'), rangeStart = ref(0), rangeEnd = ref(60), showRecords = ref(false);
 const dirty = computed(() => !!deviceParams.value && (draft.durationS !== deviceParams.value.durationS || draft.autostart !== deviceParams.value.autostart || draft.surfacePa !== deviceParams.value.surfacePa));
 const idle = computed(() => connected.value && status.value?.state === 'idle');
@@ -124,9 +124,9 @@ async function connect() {
       await api.disconnect(); clearConnectionState();
       notify('已断开设备；已读取的日志仍保留在工作台。');
     } else {
-      const result = await api.connect(port.value.trim(), simulated.value);
-      setParameters(result.parameters, true); status.value = result.status; timeStatus.value = result.timeStatus; applyDeviceSessions(result.sessions); connectionSimulated.value = result.simulated; lastStatusAt.value = Date.now(); connected.value = true;
-      notify(result.simulated ? '模拟器已连接；所有设备操作与数据均为演示。' : '设备握手成功，已读取当前状态与参数。');
+      const result = await api.connect(port.value.trim());
+      setParameters(result.parameters, true); status.value = result.status; timeStatus.value = result.timeStatus; applyDeviceSessions(result.sessions); lastStatusAt.value = Date.now(); connected.value = true;
+      notify('设备握手成功，已读取当前状态与参数。');
     }
   });
 }
@@ -162,7 +162,7 @@ async function refreshTime() {
 async function syncTime() {
   await task('校准 UTC', async () => {
     timeStatus.value = await api.syncTime();
-    notify(connectionSimulated.value ? '模拟 UTC 已校准；仅用于界面流程，不代表硬件 RTC。' : '设备 UTC 已校准并回读确认；LSI RTC 走时会漂移，重启后需重新校准。');
+    notify('设备 UTC 已校准并回读确认；LSI RTC 走时会漂移，重启后需重新校准。');
   });
 }
 async function readParameters() {
@@ -178,7 +178,7 @@ async function saveParameters() {
   await task('保存配置', async () => {
     if (dirty.value) throw new Error('请先应用编辑区配置，再保存。');
     setParameters(await api.save(), true);
-    notify(connectionSimulated.value ? '模拟配置已保存至本次应用会话；关闭页面或应用后不保证保留。' : '设备已确认配置保存并回读校验。');
+    notify('设备已确认配置保存并回读校验。');
   });
 }
 async function control(action: 'start' | 'stop' | 'zero') {
@@ -187,7 +187,7 @@ async function control(action: 'start' | 'stop' | 'zero') {
     status.value = result.status; lastStatusAt.value = Date.now(); setParameters(result.parameters);
     if (action === 'zero') {
       draft.surfacePa = result.parameters.surfacePa;
-      notify(`${connectionSimulated.value ? '模拟水面归零完成' : '水面归零成功'}，已回读并填入 ${result.parameters.surfacePa} Pa。${result.parameters.persisted ? '当前设备配置已保存。' : '归零不会自动写入 Flash，请点击“保存到设备”以便断电保留。'}${dirty.value ? '其他待应用修改仍保留，请先应用配置再保存。' : ''}`);
+      notify(`水面归零成功，已回读并填入 ${result.parameters.surfacePa} Pa。${result.parameters.persisted ? '当前设备配置已保存。' : '归零不会自动写入 Flash，请点击“保存到设备”以便断电保留。'}${dirty.value ? '其他待应用修改仍保留，请先应用配置再保存。' : ''}`);
     } else {
       notify(result.message + (action === 'stop' ? ' 等待状态自动更新，确认空闲后再断电。' : ''));
     }
@@ -216,9 +216,8 @@ async function readLog() {
       const { view: loadedView, savedPath, saveWarning } = await api.download(value => { progress.value = value; }, targetIds);
       if (cancelling.value) throw new Error('下载已取消');
       session.value = loadedView.selectedSession; density.value = appliedDensity.value = 997;
-      datasetSimulated.value = connectionSimulated.value;
       const scope = targetIds ? `会话 ${targetIds.join(', ')}` : '全部原始日志';
-      source.value = connectionSimulated.value ? `模拟实验日志 · ${scope}` : `串口 ${port.value.trim()} · ${scope}`;
+      source.value = `串口 ${port.value.trim()} · ${scope}`;
       lastSavedPath.value = savedPath ?? '';
       datasetVersion.value++; acceptView(loadedView);
       if (savedPath) {
@@ -226,7 +225,7 @@ async function readLog() {
       } else if (saveWarning) {
         notify(`日志已读取（${scope}，${loadedView.recordCount.toLocaleString()} 条），但自动保存到本地失败（${saveWarning}）；请手动点击“保存原始文件”。`, true);
       } else {
-        notify(`日志读取完成（${scope}），${loadedView.recordCount.toLocaleString()} 条有效记录；浏览器演示不写本地文件。`);
+        notify(`日志读取完成（${scope}），${loadedView.recordCount.toLocaleString()} 条有效记录。`);
       }
     } catch (error) {
       await api.disconnect().catch(() => {});
@@ -246,7 +245,7 @@ async function clearDeviceLogs() {
     const nextStatus = await api.clearLogs(value => { progress.value = value; });
     status.value = nextStatus; lastStatusAt.value = Date.now();
     applyDeviceSessions({ sessions: [], truncated: false });
-    notify(connectionSimulated.value ? '模拟设备实验数据已清空（已保留保存的配置）；工作台当前已打开的数据未受影响。' : '设备 Flash 实验数据已清空（已保留保存的配置）；工作台当前已打开的数据未受影响。');
+    notify('设备 Flash 实验数据已清空（已保留保存的配置）；工作台当前已打开的数据未受影响。');
   });
 }
 async function cancelDownload() {
@@ -260,7 +259,7 @@ async function openLog(event: Event) {
     if (file.size > MAX_LOG_BYTES) throw new Error('原始日志不得超过 32 MiB');
     const result = await api.load(new Uint8Array(await file.arrayBuffer()));
     session.value = result.selectedSession; density.value = appliedDensity.value = 997;
-    source.value = file.name; lastSavedPath.value = ''; datasetSimulated.value = false; datasetVersion.value++; acceptView(result);
+    source.value = file.name; lastSavedPath.value = ''; datasetVersion.value++; acceptView(result);
     notify(`已打开 ${file.name}，CRC 有效页 ${result.validPages}，拒绝页 ${result.rejectedPages}。`);
   });
 }
@@ -283,7 +282,13 @@ function toggleTheme() {
 }
 onMounted(() => {
   try { const theme = localStorage.getItem('zjc-theme'); dark.value = theme ? theme === 'dark' : window.matchMedia('(prefers-color-scheme: dark)').matches; } catch {}
-  log(desktop ? '桌面工作台就绪；连接后先检查状态和配置。' : '浏览器演示：仅模拟器可用，真实串口和原始日志解析需桌面应用。');
+  if (desktop) {
+    void api.discover().then(list => {
+      endpoints.value = list;
+      if (!port.value && list.length) port.value = list[0].id;
+    }).catch(() => {});
+  }
+  log(desktop ? '桌面工作台就绪；通过 USB 转串口连接后先检查状态和配置。' : '请启动 Tauri 桌面应用以连接 USB 转串口并解析原始日志。');
 });
 onUnmounted(() => { disposed = true; statusPoller.stop(); void api.disconnect().catch(() => {}); });
 </script>
@@ -294,7 +299,7 @@ onUnmounted(() => { disposed = true; statusPoller.stop(); void api.disconnect().
       <div class="tabs"><button :class="{active:tab==='data'}" @click="tab='data'"><Activity :size="17"/>数据读取</button><button :class="{active:tab==='parameters'}" @click="tab='parameters'"><SlidersHorizontal :size="17"/>参数配置</button><button :class="{active:tab==='analysis'}" @click="tab='analysis'"><Activity :size="17"/>数据分析</button></div>
       <div class="nav-tools">
         <span class="nav-note">本地运行 · 原始数据保留 · 不自动擦除</span>
-        <span class="environment" :title="desktop?'本地桌面应用':'浏览器仅提供模拟演示'"><span class="environment-full">{{desktop?'DESKTOP':'浏览器 · 模拟演示'}}</span><span class="environment-compact">{{desktop?'桌面':'模拟演示'}}</span></span>
+        <span class="environment" :title="desktop?'本地桌面应用':'仅桌面端支持 USB 转串口与原始日志'"><span class="environment-full">{{desktop?'DESKTOP':'仅限桌面端'}}</span><span class="environment-compact">{{desktop?'桌面':'网页'}}</span></span>
         <button title="使用说明" aria-label="使用说明" @click="showHelp=true"><CircleHelp :size="19"/></button>
         <button :title="dark?'使用浅色主题':'使用深色主题'" aria-label="切换明暗主题" @click="toggleTheme"><Sun v-if="dark" :size="19"/><Moon v-else :size="19"/></button>
       </div>
@@ -303,9 +308,9 @@ onUnmounted(() => { disposed = true; statusPoller.stop(); void api.disconnect().
       <main class="main">
         <div class="page-heading"><div><div class="eyebrow">UNDERWATER RECORDER</div><p>{{tab==='data'?'下载与回看实验记录，用曲线观察，用 CSV 继续分析。':tab==='parameters'?'空闲时调整设备行为，应用、确认，再保存。':'完整采样记录 · 地磁校准 · 姿态融合与结果导出'}}</p></div><span class="outlined-badge"><Cpu :size="14"/>STM32 · UWPG v1</span></div>
         <div v-if="notice" class="notice" :class="{error:noticeError}" role="status"><AlertTriangle v-if="noticeError" :size="18"/><CheckCircle2 v-else :size="18"/><span>{{notice}}</span><button aria-label="关闭提示" @click="notice=''"><X :size="16"/></button></div>
-        <div class="device-strip"><div class="device-icon"><Cpu :size="23"/></div><div><strong>{{connected?(connectionSimulated?'ZJC 模拟记录仪':'ZJC 水下记录仪'):'设备尚未连接'}}</strong><span>{{connected?(connectionSimulated?'演示环境 · 不发送硬件命令':port+' · USART1 / 115200 8N1'):'可连接设备读取日志，也可离线打开已有文件'}}</span></div><span class="connection-pill" :class="{online:connected}"><span class="tiny-dot"></span>{{stateLabel}}</span></div>
+        <div class="device-strip"><div class="device-icon"><Cpu :size="23"/></div><div><strong>{{connected?'ZJC 水下记录仪':'设备尚未连接'}}</strong><span>{{connected?port+' · USART1 / 115200 8N1':'可连接设备读取日志，也可离线打开已有文件'}}</span></div><span class="connection-pill" :class="{online:connected}"><span class="tiny-dot"></span>{{stateLabel}}</span></div>
         <template v-if="tab==='data'">
-          <section class="card data-actions"><div class="section-title"><HardDrive :size="19"/><strong>实验日志</strong><span v-if="view" class="subtle-tag">{{datasetSimulated?'SIMULATED':'UWPG'}}</span></div><p class="description">{{source || '尚未加载日志。设备空闲时可按组选择性读取或读取全部记录，也可打开本地 .bin 文件。'}}</p>
+          <section class="card data-actions"><div class="section-title"><HardDrive :size="19"/><strong>实验日志</strong><span v-if="view" class="subtle-tag">UWPG</span></div><p class="description">{{source || '尚未加载日志。设备空闲时可按组选择性读取或读取全部记录，也可打开本地 .bin 文件。'}}</p>
             <div v-if="connected" class="session-picker">
               <div class="session-picker-head">
                 <strong>设备数据组（{{deviceSessions.length ? `已选 ${selectedDownloadIds.length} / ${deviceSessions.length} 组 · ${fmtBytes(selectedDownloadBytes)}` : '暂无已索引会话'}}）</strong>
@@ -332,7 +337,7 @@ onUnmounted(() => { disposed = true; statusPoller.stop(); void api.disconnect().
             </div>
             <div class="button-row"><button class="soft-button" :disabled="!canDownload" :title="!connected?'请先连接设备':!idle?'设备空闲时可下载':!(status?.end)?'设备暂无数据':deviceSessions.length&&!selectedDownloadIds.length?'请至少选择一组数据':'下载所选或全部实验数据（自动保存原始 .bin 到本地）'" @click="readLog"><Download :size="16"/>{{downloadButtonLabel}}</button><button class="secondary" :disabled="!desktop||!free" :title="desktop?'打开原始 Flash 日志':'浏览器不支持原始日志解析，请使用桌面应用'" @click="fileInput?.click()"><FolderOpen :size="16"/>打开本地日志</button><button class="secondary" :disabled="!view||!desktop||!free" title="另存未修改的原始二进制日志" @click="saveRaw"><Save :size="16"/>保存原始文件</button><button class="secondary" :disabled="!view||!free" @click="exportCsv"><FileDown :size="16"/>导出 CSV</button><button class="danger-button" :disabled="!canClearDevice" :title="!connected?'请先连接设备':!idle?'设备空闲时可清空数据':!(status?.end)?'设备中暂无数据可清空':'清空设备 Flash 中的全部历史实验数据（保留已保存配置）'" @click="showClearConfirm=true"><Trash2 :size="16"/>清空设备数据</button></div><input ref="fileInput" type="file" accept=".bin,application/octet-stream" hidden @change="openLog">
             <div v-if="desktop" class="auto-save-bar"><span :title="lastSavedPath">{{lastSavedPath ? `已自动保存：${lastSavedPath}` : '读取设备日志时默认自动保存原始 .bin 到本地下载目录（zjc-recorder/），不覆盖旧文件'}}</span><button class="text-button" :disabled="!free" @click="openDownloadFolder"><FolderOpen :size="15"/>打开下载目录</button></div>
-            <p v-else class="footnote">浏览器只演示模拟数据；原始文件打开 / 保存和真实串口需在桌面应用使用。</p>
+            <p v-else class="footnote">USB 转串口连接与原始日志打开 / 保存需在 Tauri 桌面应用中使用。</p>
             <div v-if="busy==='下载日志'" class="download-progress"><div><strong>{{cancelling?'正在取消并关闭链路…':'正在分块下载…'}}</strong><span>{{fmtBytes(progress.received)}} / {{fmtBytes(progress.total)}} · {{progressPercent.toFixed(0)}}%</span></div><progress :value="progress.received" :max="progress.total||1"></progress><div><span>115200 波特率下，20 MiB 约需 30 分钟；取消后请等待一秒再重新连接。</span><button :disabled="cancelling" class="text-button" @click="cancelDownload">取消下载</button></div></div>
             <div v-if="busy==='清空设备数据'" class="download-progress"><div><strong>正在清空设备 Flash 数据…</strong><span>{{fmtBytes(progress.received)}} / {{fmtBytes(progress.total)}} · {{progressPercent.toFixed(0)}}%</span></div><progress :value="progress.received" :max="progress.total||1"></progress><div><span>仅擦除实验日志区并保留已保存配置；清空期间请保持供电，切勿断电或贴近磁铁。</span></div></div>
           </section>
@@ -341,7 +346,7 @@ onUnmounted(() => { disposed = true; statusPoller.stop(); void api.disconnect().
           <div v-if="view?.warnings.length" class="warnings"><div class="warning-title"><AlertTriangle :size="17"/><strong>数据质量与时间说明</strong></div><ul><li v-for="warning in view.warnings" :key="warning">{{warning}}</li></ul></div>
           <div class="chart-filters"><label>信号<select v-model="group" @change="fullRange"><option v-for="g in groups" :key="g.key" :value="g.key">{{g.label}} / {{g.unit}}</option></select></label><label>开始 / s<input type="number" v-model.number="rangeStart" min="0" step="0.1"></label><label>结束 / s<input type="number" v-model.number="rangeEnd" min="0" step="0.1"></label><button class="text-button" :disabled="!view" @click="fullRange">完整范围</button></div>
           <p v-if="!validRange" class="field-error">时间范围须为有限数值，且结束时间大于非负的开始时间。</p>
-          <SignalChart :series="chartSeries" :title="currentGroup.label" :from="validRange?rangeStart:0" :to="validRange?rangeEnd:1" :dark="dark" :simulated="datasetSimulated" :session="view?.selectedSession??null" :utc-start-ms="view?.utcStartMs??null"/>
+          <SignalChart :series="chartSeries" :title="currentGroup.label" :from="validRange?rangeStart:0" :to="validRange?rangeEnd:1" :dark="dark" :simulated="false" :session="view?.selectedSession??null" :utc-start-ms="view?.utcStartMs??null"/>
           <section v-if="view" class="card raw-preview"><div class="card-heading"><div class="section-title"><Terminal :size="17"/><strong>原始记录预览</strong><span class="subtle-tag">{{view.preview.length}} 条预览上限</span></div><button class="text-button" @click="showRecords=!showRecords">{{showRecords?'收起':'展开'}}<ChevronRight :size="16" :class="{rotated:showRecords}"/></button></div><div v-if="showRecords" class="raw-table"><p class="footnote">预览按会话与时间范围筛选，仅展示后端提供的有限条目；完整记录请导出 CSV。flags 保留估计时间和数据质量标志。</p><table><thead><tr><th>会话</th><th>类型</th><th>time_us</th><th>UTC</th><th>flags</th><th>X / 压力 Pa</th><th>Y / 水温 °C</th><th>Z / 深度 m</th><th>单位</th></tr></thead><tbody><tr v-for="(row,i) in previewRows" :key="i"><td>{{row.session}}</td><td>{{row.kind}}</td><td>{{row.timeUs}}</td><td>{{utcText(row.utcMs)}}</td><td>{{row.flags}}</td><td>{{number(row.kind==='pressure'?row.pressurePa:row.x)}}</td><td>{{number(row.kind==='pressure'?row.temperatureC:row.y)}}</td><td>{{number(row.kind==='pressure'?row.depthM:row.z)}}</td><td>{{row.units??'见表头'}}</td></tr><tr v-if="!previewRows.length"><td colspan="9">当前预览内没有符合筛选的条目；不代表完整日志没有数据。</td></tr></tbody></table></div></section>
           <div class="workspace-note">传感器原生坐标 · 时间为相对会话起点的估计值 · UTC 仅在已校准会话中粗略标注</div>
         </template>
@@ -359,16 +364,16 @@ onUnmounted(() => { disposed = true; statusPoller.stop(); void api.disconnect().
               </div>
               <div class="toggle-field"><div class="param-field-heading"><div class="param-field-title"><label for="record-autostart">上电自动记录</label><HelpTip id="record-autostart-help" label="上电自动记录">保存后，设备下次上电按此设置工作；不会自动擦除历史日志。</HelpTip></div><small>请先检查设备状态</small></div><label class="toggle-row" for="record-autostart"><input id="record-autostart" type="checkbox" v-model="draft.autostart" :disabled="!idle||!free" aria-describedby="record-autostart-help"><strong>{{draft.autostart?'已启用':'未启用'}}</strong></label></div>
             </div></fieldset>
-            <div class="parameter-state"><Save :size="16"/><span>{{!deviceParams?'连接设备后读取当前配置。':deviceParams.persisted?(connectionSimulated?'模拟已保存，仅本次应用会话内保留。':'当前设备配置已写入 Flash，断电后保留。'):'当前设备配置尚未保存；点击“保存到设备”写入 Flash 后才能断电保留。'}}</span></div>
+            <div class="parameter-state"><Save :size="16"/><span>{{!deviceParams?'连接设备后读取当前配置。':deviceParams.persisted?'当前设备配置已写入 Flash，断电后保留。':'当前设备配置尚未保存；点击“保存到设备”写入 Flash 后才能断电保留。'}}</span></div>
             <p class="config-storage-note">配置使用最后 4 KiB 的 16 页循环存储；回收擦除时断电可能丢失配置，但不会触及实验日志。请在稳定供电下保存。</p>
             <div class="param-footer"><span>修改仅在空闲时允许 · 应用后回读确认</span><button class="text-button" :disabled="!connected||!free" @click="readParameters"><RefreshCw :size="15"/>读取配置</button><button class="soft-button" :disabled="!idle||!free||!dirty" @click="writeParameters"><Check :size="15"/>应用配置</button><button class="secondary" :disabled="!idle||!free||dirty||!deviceParams||deviceParams.persisted" @click="saveParameters"><Save :size="15"/>保存到设备</button></div>
           </section>
           <section class="card acquisition-card"><div class="section-title"><Activity :size="19"/><strong>ICM-42688-P 固件采样设置</strong></div><dl><div><dt>加速度</dt><dd>1000 Hz · ±16 g</dd></div><div><dt>角速度</dt><dd>1000 Hz · ±2000 deg/s</dd></div><div><dt>LIS2MDL 地磁</dt><dd>100 Hz · 原生坐标</dd></div><div><dt>MS5837 压力</dt><dd>目标 50 Hz · OSR4096</dd></div></dl><p class="footnote">不开放量程与采样率修改，避免日志元数据和解码比例不一致。上位机不承担实时采集控制。</p></section>
         </template>
-        <AnalysisPanel :key="datasetVersion" v-show="tab==='analysis'" :loaded="!!view" :sessions="view?.sessions??[]" :selected-session="view?.selectedSession??null" :source="source" :simulated="datasetSimulated" :dark="dark" :connected="connected" :connection-simulated="connectionSimulated" :device-busy="!!busy" :density="appliedDensity" :surface-pa="deviceParams?.surfacePa??draft.surfacePa" @open-data="tab='data'" @log="log"/>
+        <AnalysisPanel :key="datasetVersion" v-show="tab==='analysis'" :loaded="!!view" :sessions="view?.sessions??[]" :selected-session="view?.selectedSession??null" :source="source" :dark="dark" :connected="connected" :device-busy="!!busy" :density="appliedDensity" :surface-pa="deviceParams?.surfacePa??draft.surfacePa" @open-data="tab='data'" @log="log"/>
       </main>
       <aside class="sidebar">
-        <section class="card"><div class="card-heading"><div class="section-title"><Settings2 :size="18"/><strong>设备连接</strong></div><span class="subtle-tag">USART1</span></div><div class="connection-body"><div class="transport-grid"><button :class="{selected:!simulated}" :disabled="connected||!free||!desktop" @click="simulated=false"><Cable :size="18"/>USB 转串口</button><button :class="{selected:simulated}" :disabled="connected||!free" @click="simulated=true"><Cpu :size="18"/>模拟记录仪</button></div><template v-if="!simulated"><label class="field-heading" for="port">端口 · 可手动输入</label><div class="endpoint-row"><input id="port" v-model="port" list="serial-ports" placeholder="例如 COM5" :disabled="connected||!free"><datalist id="serial-ports"><option v-for="endpoint in endpoints" :key="endpoint.id" :value="endpoint.id">{{endpoint.name}}</option></datalist><button class="refresh" :disabled="connected||!free||!desktop" title="扫描串口" aria-label="扫描串口" @click="scan"><RefreshCw :size="17" :class="{spinning:busy==='扫描串口'}"/></button></div><div class="serial-info"><span>115200 baud</span><span>8 数据位 · 无校验 · 1 停止位</span></div></template><p class="connection-help">{{simulated?'无硬件演示。模拟日志、保存结果与设备状态不代表真实实验。':'使用 3.3 V 逻辑串口，TX/RX 交叉并共地。连接时确认 UWREC 协议，不自动开始记录。'}}</p><button class="connect-button" :disabled="!free||(!connected&&!simulated&&!port.trim())" @click="connect"><Unplug v-if="connected" :size="17"/><Cable v-else :size="17"/>{{busy==='连接与握手'?'正在握手…':connected?'断开设备':simulated?'连接模拟器':'连接设备'}}</button></div></section>
+        <section class="card"><div class="card-heading"><div class="section-title"><Settings2 :size="18"/><strong>设备连接</strong></div><span class="subtle-tag">USB 转串口</span></div><div class="connection-body"><label class="field-heading" for="port">串口端口 · 可手动输入</label><div class="endpoint-row"><input id="port" v-model="port" list="serial-ports" placeholder="例如 /dev/ttyACM0 或 COM5" :disabled="connected||!free||!desktop"><datalist id="serial-ports"><option v-for="endpoint in endpoints" :key="endpoint.id" :value="endpoint.id">{{endpoint.name}}</option></datalist><button class="refresh" :disabled="connected||!free||!desktop" title="扫描串口" aria-label="扫描串口" @click="scan"><RefreshCw :size="17" :class="{spinning:busy==='扫描串口'}"/></button></div><div class="serial-info"><span>115200 baud</span><span>8 数据位 · 无校验 · 1 停止位</span></div><p class="connection-help">使用 3.3 V 逻辑串口，TX/RX 交叉并共地。连接时确认 UWREC 协议，不自动开始记录。</p><button class="connect-button" :disabled="!free||!desktop||(!connected&&!port.trim())" @click="connect"><Unplug v-if="connected" :size="17"/><Cable v-else :size="17"/>{{busy==='连接与握手'?'正在握手…':connected?'断开设备':'连接设备'}}</button></div></section>
         <section class="card session-card"><div class="section-title"><Cpu :size="18"/><strong>设备状态</strong><HelpTip id="device-status-help" label="设备状态">连接后每 2 秒自动读取设备状态、Flash 空间和 UTC；下载或执行其他操作时暂停刷新。断开连接后停止刷新。停止记录后，请等待状态变为空闲，并确认错误计数后再断电。</HelpTip><span class="subtle-tag status-auto-state" :title="lastStatusAt?'最后更新：'+new Date(lastStatusAt).toLocaleTimeString('zh-CN',{hour12:false}):'等待设备连接'">{{connected?(busy?'刷新暂停':'自动刷新'):'未连接'}}</span><button class="icon-button" :disabled="!connected||!free" title="刷新状态" aria-label="刷新状态" @click="refresh"><RefreshCw :size="15"/></button></div>
           <div class="flash-storage" :class="{'flash-full':flashUsage?.remaining===0}">
             <div class="flash-storage-heading"><span class="flash-storage-label">Flash 剩余空间<HelpTip id="flash-storage-help" label="Flash 空间">日志区容量 {{(LOG_CAPACITY_BYTES/1048576).toFixed(3)}} MiB，不含 4 KiB 配置区。剩余空间根据设备返回的日志末地址计算，连接后随设备状态自动刷新。记录过程中尚未写入的队列数据不计入已用空间。</HelpTip></span><strong class="flash-free" :title="flashUsage?flashUsage.remaining.toLocaleString()+' 字节剩余':''">{{flashUsage?fmtBytes(flashUsage.remaining):'—'}}</strong></div>
@@ -380,12 +385,12 @@ onUnmounted(() => { disposed = true; statusPoller.stop(); void api.disconnect().
             <p v-else class="footnote">连接设备后读取剩余空间。</p>
           </div>
           <dl><div><dt>当前状态</dt><dd>{{stateLabel}}</dd></div><div><dt>会话编号</dt><dd>{{status?.session??'—'}}</dd></div><div><dt>系统电压</dt><dd>{{status?(status.supplyMv/1000).toFixed(3)+' V':'—'}}</dd></div><div><dt>日志末地址</dt><dd>{{status?fmtBytes(status.end):'—'}}</dd></div><div><dt>已提交 / 队列</dt><dd>{{status?status.committed.toLocaleString()+' / '+status.queued:'—'}}</dd></div><div><dt>丢弃 / FIFO 丢失 / I/O</dt><dd>{{status?status.dropped+' / '+status.fifoLoss+' / '+status.ioErrors:'—'}}</dd></div><div><dt class="status-term-help">设备 UTC<HelpTip id="device-utc-help" label="设备 UTC">仅在你点击“校准 UTC”时用电脑系统时间校准，自动刷新不会改写设备时钟。RTC 使用内部 LSI，会随温度漂移，重启后未重新校准即无效。记录时间轴仍是会话相对时间。</HelpTip></dt><dd>{{utcText(timeStatus?.utcMs)}}</dd></div><div><dt>存储错误码</dt><dd>{{status?.error??'—'}}</dd></div></dl><div class="time-actions"><button class="secondary" :disabled="!connected||!free" @click="refreshTime"><RefreshCw :size="14"/>读取时间</button><button class="soft-button" :disabled="!idle||!free" @click="syncTime"><Check :size="14"/>校准 UTC</button></div></section>
-        <section class="card logs-card"><div class="card-heading"><div class="section-title"><Terminal :size="17"/><strong>操作日志</strong><span class="subtle-tag">{{logs.length}}</span></div><div class="heading-actions"><button title="导出当前列表" aria-label="导出当前列表" :disabled="!logs.length" @click="downloadText('zjc-workbench.log',logs.map(l=>l.time+' ['+l.level+'] '+l.message).join('\n'))"><Download :size="16"/></button><button title="清空当前列表（不删除日志文件）" aria-label="清空当前列表" :disabled="!logs.length" @click="logs=[]"><Trash2 :size="16"/></button></div></div><div class="log-storage"><template v-if="desktop"><span>{{storageError?'保存异常':logPath?'自动保存已开启':'正在定位日志…'}}</span><button class="text-button" :disabled="!logPath" :title="logPath || '日志文件尚不可用'" @click="openLogFolder"><FolderOpen :size="15"/>打开日志目录</button></template><span v-else>浏览器演示 · 仅保留当前列表，可手动导出</span><p v-if="storageError" role="alert">{{storageError}}</p></div><div class="log-content"><div v-for="(entry,i) in [...logs].reverse()" :key="logs.length-i" class="log-entry" :class="entry.level"><time>{{entry.time}}</time><p>{{entry.message}}</p></div><p class="empty-logs" v-if="!logs.length">暂无日志</p></div></section>
+        <section class="card logs-card"><div class="card-heading"><div class="section-title"><Terminal :size="17"/><strong>操作日志</strong><span class="subtle-tag">{{logs.length}}</span></div><div class="heading-actions"><button title="导出当前列表" aria-label="导出当前列表" :disabled="!logs.length" @click="downloadText('zjc-workbench.log',logs.map(l=>l.time+' ['+l.level+'] '+l.message).join('\n'))"><Download :size="16"/></button><button title="清空当前列表（不删除日志文件）" aria-label="清空当前列表" :disabled="!logs.length" @click="logs=[]"><Trash2 :size="16"/></button></div></div><div class="log-storage"><template v-if="desktop"><span>{{storageError?'保存异常':logPath?'自动保存已开启':'正在定位日志…'}}</span><button class="text-button" :disabled="!logPath" :title="logPath || '日志文件尚不可用'" @click="openLogFolder"><FolderOpen :size="15"/>打开日志目录</button></template><span v-else>仅限桌面端自动保存日志</span><p v-if="storageError" role="alert">{{storageError}}</p></div><div class="log-content"><div v-for="(entry,i) in [...logs].reverse()" :key="logs.length-i" class="log-entry" :class="entry.level"><time>{{entry.time}}</time><p>{{entry.message}}</p></div><p class="empty-logs" v-if="!logs.length">暂无日志</p></div></section>
         <div class="sidebar-bottom"><HardDrive :size="12"/>数据在本地处理 · 无自动上传</div>
       </aside>
     </div>
-    <footer class="bottom-bar"><div class="status"><span class="tiny-dot" :class="{green:connected}"></span>{{busy?busy+'…':connected?stateLabel:'离线工作台'}}<span class="footer-divider"></span><span>{{connected&&connectionSimulated?'模拟环境':desktop?'本地桌面应用':'浏览器演示'}}</span></div><div class="bottom-actions"><span class="stop-reminder">先停止并确认空闲，再贴磁铁断电</span><button class="secondary" :disabled="!connected||!free||status?.state==='idle'" @click="control('stop')"><Square :size="16"/>停止记录</button><button class="primary" :disabled="!idle||!free" @click="control('start')"><Play :size="18"/>开始记录</button></div></footer>
-    <div v-if="showHelp" class="modal-overlay" @click.self="showHelp=false"><section class="card modal" role="dialog" aria-modal="true" aria-labelledby="help-title"><button class="close" aria-label="关闭说明" @click="showHelp=false"><X :size="20"/></button><Waves :size="30"/><h2 id="help-title">从一次可靠的记录开始。</h2><p>连接后先检查设备状态与参数。水面静置并归零，再开始实验；停止后等待状态自动更新，确认空闲和错误计数后再断电。</p><p>设备日志与本地日志共用解码流程。可在数据读取页按实验组选择性下载（例如仅下载第 1 组或第 2 组），也可清空设备历史数据（保留已保存配置）。CSV 保留所选会话的全部有效记录；曲线只用于查看，最多显示每通道 2,000 点。</p><p>“应用配置”改变设备当前行为；“保存到设备”才请求断电保留。模拟器仅在本次应用会话中保存，不代表真实 Flash 验证。浏览器不提供原始日志解析和硬件连接。</p><p>时间戳相对于每轮 start，不是入水时刻；校准 UTC 只提供会话起点的粗略锚点。RTC 使用内部 LSI，会随时间漂移，重启后未重新校准即无效；无有效锚点时日志不显示 UTC。原生轴、估计时间标志及数据质量警告应保留。</p><button class="primary" @click="showHelp=false">知道了<ChevronRight :size="16"/></button></section></div>
+    <footer class="bottom-bar"><div class="status"><span class="tiny-dot" :class="{green:connected}"></span>{{busy?busy+'…':connected?stateLabel:'离线工作台'}}<span class="footer-divider"></span><span>{{desktop?'本地桌面应用':'仅限桌面端'}}</span></div><div class="bottom-actions"><span class="stop-reminder">先停止并确认空闲，再贴磁铁断电</span><button class="secondary" :disabled="!connected||!free||status?.state==='idle'" @click="control('stop')"><Square :size="16"/>停止记录</button><button class="primary" :disabled="!idle||!free" @click="control('start')"><Play :size="18"/>开始记录</button></div></footer>
+    <div v-if="showHelp" class="modal-overlay" @click.self="showHelp=false"><section class="card modal" role="dialog" aria-modal="true" aria-labelledby="help-title"><button class="close" aria-label="关闭说明" @click="showHelp=false"><X :size="20"/></button><Waves :size="30"/><h2 id="help-title">从一次可靠的记录开始。</h2><p>连接后先检查设备状态与参数。水面静置并归零，再开始实验；停止后等待状态自动更新，确认空闲和错误计数后再断电。</p><p>设备日志与本地日志共用解码流程。可在数据读取页按实验组选择性下载（例如仅下载第 1 组或第 2 组），读取后自动保存原始 .bin 到本地下载目录；也可清空设备历史数据（保留已保存配置）。CSV 保留所选会话的全部有效记录；曲线只用于查看，最多显示每通道 2,000 点。</p><p>“应用配置”改变设备当前行为；“保存到设备”才请求断电保留。USB 转串口连接与原始日志解析需在 Tauri 桌面应用中使用。</p><p>时间戳相对于每轮 start，不是入水时刻；校准 UTC 只提供会话起点的粗略锚点。RTC 使用内部 LSI，会随时间漂移，重启后未重新校准即无效；无有效锚点时日志不显示 UTC。原生轴、估计时间标志及数据质量警告应保留。</p><button class="primary" @click="showHelp=false">知道了<ChevronRight :size="16"/></button></section></div>
     <div v-if="showClearConfirm" class="modal-overlay" @click.self="showClearConfirm=false"><section class="card modal danger-modal" role="dialog" aria-modal="true" aria-labelledby="clear-title"><button class="close" aria-label="关闭确认框" @click="showClearConfirm=false"><X :size="20"/></button><AlertTriangle :size="30"/><h2 id="clear-title">确认清空设备实验数据？</h2><p>将永久擦除设备 Flash 中的全部历史实验数据（{{deviceSessions.length ? `共 ${deviceSessions.length} 组 · ` : ''}}{{fmtBytes(status?.end ?? 0)}}），操作不可撤销。</p><p>请先确认重要实验数据已经下载并保存。已保存的设备配置（记录时长、水面压力基准、上电自动记录）会保留；工作台当前已打开的本地或已下载数据不会被清除。清空期间请保持供电，切勿断电或贴近磁铁。</p><div class="modal-actions"><button class="secondary" @click="showClearConfirm=false">取消</button><button class="danger-primary" @click="clearDeviceLogs"><Trash2 :size="16"/>确认清空设备数据</button></div></section></div>
   </div>
 </template>

@@ -310,24 +310,20 @@ fn pressure(coefficients: &[u16; 8], d1: u32, d2: u32) -> (f64, f64) {
     let c = coefficients.map(i64::from);
     let dt = i64::from(d2) - c[5] * 256;
     let temp = 2000 + dt * c[6] / 8_388_608;
-    let sens = c[1] * 32_768 + c[3] * dt / 256;
-    let off = c[2] * 65_536 + c[4] * dt / 128;
-    let delta = temp - 2000;
-    let (ti, mut oi, mut si) = if temp < 2000 {
+    let sens = c[1] * 65_536 + c[3] * dt / 128;
+    let off = c[2] * 131_072 + c[4] * dt / 64;
+    let (ti, oi, si) = if temp < 2000 {
+        let delta = temp - 2000;
         (
-            3 * dt * dt / 8_589_934_592,
-            3 * delta * delta / 2,
-            5 * delta * delta / 8,
+            11 * dt * dt / 34_359_738_368,
+            31 * delta * delta / 8,
+            63 * delta * delta / 32,
         )
     } else {
-        (2 * dt * dt / 137_438_953_472, delta * delta / 16, 0)
+        (0, 0, 0)
     };
-    if temp < -1500 {
-        oi += 7 * (temp + 1500).pow(2);
-        si += 4 * (temp + 1500).pow(2);
-    }
     (
-        ((i64::from(d1) * (sens - si) / 2_097_152 - (off - oi)) / 8192 * 10) as f64,
+        ((i64::from(d1) * (sens - si) / 2_097_152 - (off - oi)) / 32_768) as f64,
         (temp - ti) as f64 / 100.0,
     )
 }
@@ -715,7 +711,7 @@ pub fn decode(data: &[u8], density: f64, session: Option<u32>) -> Result<LogView
         scan.warnings.add("存在超出 600 秒的相对时间，可能是已知 start 边界 uint32 下溢；异常原始时间保留在完整 CSV 中，未静默过滤；曲线与预览仍受显示数量上限约束。");
     }
     if invalid_pressure {
-        scan.warnings.add("部分压力记录没有可用的 30BA 校准或原始 D1/D2 无效；保留 D1/D2，但不生成压力、温度或深度。");
+        scan.warnings.add("部分压力记录没有可用的 02BA01 校准或原始 D1/D2 无效；保留 D1/D2，但不生成压力、温度或深度。");
     }
     if unknown {
         scan.warnings
@@ -850,7 +846,7 @@ pub fn demo_log() -> Vec<u8> {
                 };
                 record[2..6].copy_from_slice(&(i * 50_000).to_le_bytes());
                 if kind == 4 {
-                    let d1 = (2_259_272.0 + 25_000.0 * (t / 8.0).sin().powi(2)) as u32;
+                    let d1 = (5_339_552.0 + 1_600_000.0 * (t / 8.0).sin().powi(2)) as u32;
                     record[6..9].copy_from_slice(&d1.to_le_bytes()[..3]);
                     record[9..12].copy_from_slice(&7_680_000u32.to_le_bytes()[..3]);
                 } else {

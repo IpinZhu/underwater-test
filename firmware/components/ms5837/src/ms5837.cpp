@@ -64,28 +64,20 @@ Status Ms5837::compensate(const std::array<std::uint16_t, 8> &c, std::uint32_t d
         return Status::invalid;
     const std::int64_t dt = std::int64_t(d2) - std::int64_t(c[5]) * 256;
     std::int64_t temp = 2000 + dt * c[6] / 8388608;
-    std::int64_t sens = std::int64_t(c[1]) * 32768 + std::int64_t(c[3]) * dt / 256;
-    std::int64_t off = std::int64_t(c[2]) * 65536 + std::int64_t(c[4]) * dt / 128;
-    const auto delta = temp - 2000;
+    std::int64_t sens = std::int64_t(c[1]) * 65536 + std::int64_t(c[3]) * dt / 128;
+    std::int64_t off = std::int64_t(c[2]) * 131072 + std::int64_t(c[4]) * dt / 64;
     std::int64_t ti{}, oi{}, si{};
     if (temp < 2000) {
-        ti = 3 * dt * dt / 8589934592LL;
-        oi = 3 * delta * delta / 2;
-        si = 5 * delta * delta / 8;
-        if (temp < -1500) {
-            const auto cold = temp + 1500;
-            oi += 7 * cold * cold;
-            si += 4 * cold * cold;
-        }
-    } else {
-        ti = 2 * dt * dt / 137438953472LL;
-        oi = delta * delta / 16;
+        const auto delta = temp - 2000;
+        ti = 11 * dt * dt / 34359738368LL;
+        oi = 31 * delta * delta / 8;
+        si = 63 * delta * delta / 32;
     }
     temp -= ti;
     sens -= si;
     off -= oi;
-    // Formula yields 0.1 mbar = 10 Pa for the 30BA model.
-    const auto pa = ((std::int64_t(d1) * sens / 2097152 - off) / 8192) * 10;
+    // Formula yields 0.01 mbar = 1 Pa for the MS5837-02BA01 model.
+    const auto pa = (std::int64_t(d1) * sens / 2097152 - off) / 32768;
     out.d1 = d1;
     out.d2 = d2;
     out.temperature_centi_c = static_cast<std::int32_t>(temp);
