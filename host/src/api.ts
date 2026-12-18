@@ -18,6 +18,18 @@ export interface Connection {
 export interface ControlResult { message: string; status: DeviceStatus; parameters: Parameters }
 export interface Point { time: number; value: number }
 export interface Series { key: string; label: string; unit: string; points: Point[] }
+export interface DepthPoint { time: number; depthM: number; pressurePa: number; temperatureC: number }
+export interface DepthSeries {
+  session: number; density: number; surfacePa: number | null;
+  points: DepthPoint[]; invalidTime: number; invalidPressure: number;
+}
+export interface SensorSnapshot {
+  initImu: number; initMag: number; initPressure: number; initFlash: number;
+  readAcc: number; readGyro: number; readMag: number;
+  accRaw: [number, number, number]; gyroRaw: [number, number, number]; magRaw: [number, number, number];
+  accG: [number, number, number]; gyroDps: [number, number, number]; magUt: [number, number, number];
+  magFresh: boolean; pressurePa: number; temperatureC: number; surfacePa: number; simulated: boolean;
+}
 export interface LogRow {
   session: number; kind: string; timeUs: number; utcMs: number | null; flags: number;
   rawX: number | null; rawY: number | null; rawZ: number | null;
@@ -37,6 +49,7 @@ export const LOG_CAPACITY_BYTES = MAX_LOG_BYTES - 4096;
 const defaults = (): Parameters => ({ durationS: 600, autostart: false, surfacePa: 101325, persisted: false });
 let params = defaults();
 let connected = false;
+let connectedAt = 0;
 let downloaded = false;
 let downloadedSessions: number[] = [1, 2];
 let downloadGeneration = 0;
@@ -158,6 +171,50 @@ function simulatedView(density: number, session: number | null): LogView {
   return { selectedSession: selected, sessions: [...available], recordCount: rows.length, utcStartMs, validPages: available.length * 390, rejectedPages: 0,
     warnings, series, preview: rows.slice(0, 150) };
 }
+function simulatedSensors(): SensorSnapshot {
+  requireConnection();
+  const elapsed = (performance.now() - connectedAt) / 1000;
+  const cycle = elapsed % 18;
+  let depthM = 0;
+  if (cycle >= 2 && cycle < 13) depthM = 4.5 * (0.5 - 0.5 * Math.cos(Math.PI * (cycle - 2) / 11));
+  else if (cycle >= 13 && cycle < 15) depthM = 4.5;
+  else if (cycle >= 15) depthM = 4.5 * (0.5 + 0.5 * Math.cos(Math.PI * (cycle - 15) / 3));
+  const roll = 0.32 * Math.sin(elapsed * 0.85), pitch = 0.24 * Math.cos(elapsed * 0.62), yaw = (elapsed * 0.35) % (2 * Math.PI);
+  const rd = 0.32 * 0.85 * Math.cos(elapsed * 0.85), pd = -0.24 * 0.62 * Math.sin(elapsed * 0.62), yd = 0.35;
+  const inv = (v: [number, number, number]): [number, number, number] => {
+    const cr = Math.cos(roll), sr = Math.sin(roll), cp = Math.cos(pitch), sp = Math.sin(pitch), cy = Math.cos(yaw), sy = Math.sin(yaw);
+    const x1 = cy * v[0] + sy * v[1], y1 = -sy * v[0] + cy * v[1], z1 = v[2];
+    const x2 = cp * x1 - sp * z1, y2 = y1, z2 = sp * x1 + cp * z1;
+    return [x2, cr * y2 + sr * z2, -sr * y2 + cr * z2];
+  };
+  const acc = inv([0, 0, 1]), rad2deg = 180 / Math.PI;
+  const gyro: [number, number, number] = [
+    (rd - yd * Math.sin(pitch)) * rad2deg,
+    (pd * Math.cos(roll) + yd * Math.sin(roll) * Math.cos(pitch)) * rad2deg,
+    (-pd * Math.sin(roll) + yd * Math.cos(roll) * Math.cos(pitch)) * rad2deg,
+  ];
+  const magU = inv([24, 0, -38]);
+  const mag: [number, number, number] = [-magU[0], magU[1], magU[2]];
+  const toRaw = (val: number, lsb: number) => Math.max(-32768, Math.min(32767, Math.round(val / lsb)));
+  const accLsb = 16 / 32768, gyroLsb = 2000 / 32768, magLsb = 0.15;
+  const accRaw: [number, number, number] = [toRaw(acc[0], accLsb), toRaw(acc[1], accLsb), toRaw(acc[2], accLsb)];
+  const gyroRaw: [number, number, number] = [toRaw(gyro[0], gyroLsb), toRaw(gyro[1], gyroLsb), toRaw(gyro[2], gyroLsb)];
+  const magRaw: [number, number, number] = [toRaw(mag[0], magLsb), toRaw(mag[1], magLsb), toRaw(mag[2], magLsb)];
+  const surfacePa = params.surfacePa;
+  return {
+    initImu: 0, initMag: 0, initPressure: 0, initFlash: 0,
+    readAcc: 0, readGyro: 0, readMag: 0,
+    accRaw, gyroRaw, magRaw,
+    accG: [accRaw[0] * accLsb, accRaw[1] * accLsb, accRaw[2] * accLsb],
+    gyroDps: [gyroRaw[0] * gyroLsb, gyroRaw[1] * gyroLsb, gyroRaw[2] * gyroLsb],
+    magUt: [magRaw[0] * magLsb, magRaw[1] * magLsb, magRaw[2] * magLsb],
+    magFresh: true,
+    pressurePa: Math.round(surfacePa + depthM * 997 * 9.80665),
+    temperatureC: 21.4 - depthM * 0.12,
+    surfacePa,
+    simulated: true,
+  };
+}
 function validateView(density: number, session: number | null) {
   if (!Number.isFinite(density) || density < 1 || density > 2000) throw new Error('水密度应在 1–2000 kg/m³ 之间');
   if (session !== null && (!Number.isInteger(session) || session < 1)) throw new Error('会话编号无效');
@@ -171,7 +228,7 @@ export const api = {
   async connect(port: string, simulated: boolean): Promise<Connection> {
     if (desktop) return invoke('connect_device', { port, simulated });
     if (!simulated) throw new Error('浏览器模式无法连接真实串口，请启动桌面应用');
-    connected = true; timeAnchor = null;
+    connected = true; connectedAt = performance.now(); timeAnchor = null;
     return {
       parameters: { ...params }, status: simulatedStatus(), timeStatus: { valid: false, utcMs: null },
       sessions: simulatedSessionList(), simulated: true,
@@ -188,6 +245,10 @@ export const api = {
   async sessions(): Promise<SessionList> {
     if (desktop) return invoke('list_sessions');
     assertIdle(); return simulatedSessionList();
+  },
+  async sensors(): Promise<SensorSnapshot> {
+    if (desktop) return invoke('read_sensors');
+    return simulatedSensors();
   },
   async timeStatus(): Promise<TimeStatus> {
     if (desktop) return invoke('time_status');
@@ -302,6 +363,15 @@ export const api = {
     const rows = simulatedRows(997, session).filter(r => ['acceleration','gyro','magnetic'].includes(r.kind));
     const kinds = ['acceleration','gyro','magnetic'];
     return encodePacket({ schema:'zjc-analysis-input-v1', session, utcStartMs:simulatedUtcStart(session), sourceCrc32:'browser-demo-'+session, simulated:true, counts:kinds.map(k=>rows.filter(r=>r.kind===k).length), invalidTime:0, unknownUnits:0, accelerationRange:24, gyroRange:2000, warnings:['浏览器原有模拟日志仅演示界面，不是物理一致的姿态真值。'] }, rows.map(r=>({kind:kinds.indexOf(r.kind)+1,t:r.timeUs/1e6,v:[r.x!,r.y!,r.z!],flags:r.flags})));
+  },
+  async sessionDepth(density: number, session: number): Promise<DepthSeries> {
+    validateView(density, session);
+    if (desktop) return invoke('session_depth', { density, session });
+    if (!downloaded) throw new Error('请先读取模拟日志');
+    const points = simulatedRows(density, session)
+      .filter(r => r.kind === 'pressure' && r.depthM !== null && r.pressurePa !== null && r.temperatureC !== null)
+      .map(r => ({ time: r.timeUs / 1e6, depthM: r.depthM!, pressurePa: r.pressurePa!, temperatureC: r.temperatureC! }));
+    return { session, density, surfacePa: 101325, points, invalidTime: 0, invalidPressure: 0 };
   },
   async saveRaw(): Promise<boolean> {
     if (!desktop) throw new Error('原始日志保存需要桌面应用');

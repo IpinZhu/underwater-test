@@ -1,21 +1,23 @@
 <script setup lang="ts">
 import { computed, onUnmounted, reactive, ref, watch } from 'vue';
 import { Activity, Download, FileDown, FlaskConical, Play, RotateCcw, Square, Upload } from 'lucide-vue-next';
-import { api, downloadText, type LogLevel, type Series } from './api';
+import { api, downloadText, type DepthSeries, type LogLevel, type Series } from './api';
 import SignalChart from './SignalChart.vue';
+import DescentViewer from './DescentViewer.vue';
 import HelpTip from './HelpTip.vue';
 import { DEFAULT_OPTIONS } from './analysis/types';
-import type { AnalysisOptions, AnalysisResult, Calibration } from './analysis/types';
+import type { AnalysisOptions, AnalysisResult, AxisMap, Calibration, Vec3 } from './analysis/types';
 import { validateCalibration } from './analysis/calibration';
 import { analysisCsv } from './analysis/engine';
+import { demoDepthSeries } from './analysis/descent';
 import './analysis.css';
-const props=defineProps<{loaded:boolean;sessions:number[];selectedSession:number|null;source:string;dark:boolean;simulated:boolean}>();
+const props=defineProps<{loaded:boolean;sessions:number[];selectedSession:number|null;source:string;dark:boolean;simulated:boolean;connected:boolean;connectionSimulated:boolean;deviceBusy:boolean;density:number;surfacePa:number}>();
 const emit=defineEmits<{openData:[];log:[message:string,level:LogLevel]}>();
 const mode=ref<'log'|'demo'>('log'),selected=ref(props.selectedSession??props.sessions.at(-1)??1),calibrationSession=ref(selected.value);
 const options=reactive<AnalysisOptions>(JSON.parse(JSON.stringify(DEFAULT_OPTIONS)));
 const imuMap=reactive([1,2,3]),magMap=reactive([-1,2,3]);
 const calFrom=ref(0),calTo=ref(60),biasFrom=ref(0),biasTo=ref(1),staticConfirmed=ref(false);
-const calibration=ref<Calibration|null>(null),result=ref<AnalysisResult|null>(null),resultSignature=ref('');
+const calibration=ref<Calibration|null>(null),result=ref<AnalysisResult|null>(null),depthSeries=ref<DepthSeries|null>(null),resultSignature=ref('');
 const busy=ref(''),progress=ref(0),message=ref(''),error=ref(false),chartGroup=ref('delta'),calFile=ref<HTMLInputElement>();
 let worker:Worker|undefined,requestId=0;
 const ready=computed(()=>mode.value==='demo'||props.loaded);
@@ -25,6 +27,11 @@ function snapshot():AnalysisOptions{return JSON.parse(JSON.stringify({...options
 const signature=computed(()=>JSON.stringify({mode:mode.value,session:selected.value,options:snapshot(),calibration:calibration.value}));
 const stale=computed(()=>!!result.value&&resultSignature.value!==signature.value);
 watch(()=>props.sessions,()=>{if(!props.sessions.includes(selected.value)){selected.value=props.selectedSession??props.sessions.at(-1)??1;calibrationSession.value=selected.value;}});
+watch(()=>props.density,async next=>{
+  if(!result.value)return;
+  if(result.value.meta.sourceCrc32==='synthetic-v1'){depthSeries.value=demoDepthSeries(next);return;}
+  if(props.loaded){try{depthSeries.value=await api.sessionDepth(next,result.value.meta.session);}catch{depthSeries.value=null;}}
+});
 function inform(text:string,failed=false,record=false,level?:LogLevel){message.value=text;error.value=failed;if(record||failed)emit('log',text,level??(failed?'error':'success'));}
 function cancel(){requestId++;worker?.terminate();worker=undefined;busy.value='';inform('分析已取消；原始日志和之前的结果未改变。',false,true,'warning');}
 onUnmounted(()=>{requestId++;worker?.terminate();});
@@ -45,17 +52,24 @@ async function execute(action:'analyze'|'fit'|'bias'){
   const id=++requestId,config=snapshot(),startedSignature=signature.value;
   busy.value=action;progress.value=0;inform(action==='fit'?'正在读取完整地磁数据并拟合椭球…':action==='bias'?'正在检查静止区间…':'正在读取完整传感器记录并计算姿态…');
   try{
-    const buffer=mode.value==='demo'?undefined:await api.analysisData(action==='fit'?calibrationSession.value:selected.value);
+    const targetSession=action==='fit'?calibrationSession.value:selected.value;
+    const buffer=mode.value==='demo'?undefined:await api.analysisData(targetSession);
+    const depthPromise=action==='analyze'?(mode.value==='demo'?Promise.resolve(demoDepthSeries(props.density)):api.sessionDepth(props.density,targetSession).catch(()=>null)):Promise.resolve(null);
     if(id!==requestId)return;
     worker=new Worker(new URL('./analysis/worker.ts',import.meta.url),{type:'module'});
-    worker.onmessage=({data})=>{
+    worker.onmessage=async({data})=>{
       if(data.id!==requestId)return;
       if(data.type==='progress'){progress.value=data.ratio;return;}
       worker?.terminate();worker=undefined;busy.value='';
       if(data.type==='error'){inform(data.message,true);return;}
       if(data.type==='fit'){calibration.value=data.calibration;inform('地磁椭球拟合完成。请检查残差与覆盖度；参数仅用于本地离线分析，不会写入设备。',false,true);}
       else if(data.type==='bias'){options.gyroBias=data.bias;inform('陀螺零偏已填入统一坐标系；运行分析时扣除，不写入设备。',false,true);}
-      else {result.value=data.result;resultSignature.value=startedSignature;progress.value=1;inform(`分析完成，${data.result.counts.output.toLocaleString()} 个输出点、${data.result.counts.segments} 个独立段。请检查质量提示。`,false,true);}
+      else {
+        const fetchedDepth=await depthPromise;
+        if(id!==requestId)return;
+        depthSeries.value=fetchedDepth;
+        result.value=data.result;resultSignature.value=startedSignature;progress.value=1;inform(`分析完成，${data.result.counts.output.toLocaleString()} 个输出点、${data.result.counts.segments} 个独立段。请检查质量提示。`,false,true);
+      }
     };
     worker.onerror=event=>{if(id!==requestId)return;worker?.terminate();worker=undefined;busy.value='';inform('分析线程失败：'+event.message,true);};
     worker.postMessage({id,action,buffer,demo:mode.value==='demo',simulated:props.simulated,options:config,calibration:calibration.value?JSON.parse(JSON.stringify(calibration.value)):null,from:action==='bias'?biasFrom.value:calFrom.value,to:action==='bias'?biasTo.value:calTo.value},buffer?[buffer]:[]);
@@ -100,6 +114,8 @@ const references=[{title:'ST DT0059：传感器椭球拟合校准',url:'https://
       </div></fieldset>
       <p class="analysis-description">按原始采样时间融合，输出频率只决定保留哪些姿态点。图表显示再降采样，CSV 保留所有选定输出点。</p>
     </section>
+
+    <DescentViewer :result="result" :depth-series="depthSeries" :dark="dark" :connected="connected" :connection-simulated="connectionSimulated" :device-busy="deviceBusy" :density="density" :surface-pa="surfacePa" :imu-map="(imuMap as unknown as AxisMap)" :mag-map="(magMap as unknown as AxisMap)" :calibration="calibration" :gyro-bias="(options.gyroBias as Vec3)" :stale="stale" @live-error="msg=>emit('log',msg,'error')"/>
 
     <section class="card analysis-card">
       <div class="analysis-heading"><div class="section-title"><strong>1. 地磁硬铁 / 软铁校准</strong><HelpTip id="analysis-mag-help" label="地磁校准">需要同一设备在相同安装与磁环境下充分三维旋转。普通下落实验通常不具备完整校准覆盖。椭球校正只确定形状与偏置，不能仅凭这些数据确定绝对磁场强度或安装旋转。</HelpTip></div><div class="button-row"><button class="secondary" :disabled="!!busy" @click="calFile?.click()"><Upload :size="16"/>导入校准 JSON</button><button class="secondary" :disabled="!calibration||!!busy" @click="exportCalibration"><Download :size="16"/>导出校准 JSON</button></div></div>

@@ -126,6 +126,31 @@ pub struct ControlResult {
     pub status: DeviceStatus,
     pub parameters: Parameters,
 }
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SensorSnapshot {
+    pub init_imu: u8,
+    pub init_mag: u8,
+    pub init_pressure: u8,
+    pub init_flash: u8,
+    pub read_acc: u8,
+    pub read_gyro: u8,
+    pub read_mag: u8,
+    pub acc_raw: [i16; 3],
+    pub gyro_raw: [i16; 3],
+    pub mag_raw: [i16; 3],
+    pub acc_g: [f64; 3],
+    pub gyro_dps: [f64; 3],
+    pub mag_ut: [f64; 3],
+    pub mag_fresh: bool,
+    pub pressure_pa: i32,
+    pub temperature_c: f64,
+    pub surface_pa: i32,
+    pub simulated: bool,
+}
+const LIVE_ACCEL_G_PER_LSB: f64 = 16.0 / 32768.0;
+const LIVE_GYRO_DPS_PER_LSB: f64 = 2000.0 / 32768.0;
+const LIVE_MAG_UT_PER_LSB: f64 = 0.15;
 fn field<'a>(line: &'a str, key: &str) -> Result<&'a str> {
     let mut values = line
         .split_whitespace()
@@ -271,11 +296,72 @@ pub fn parse_clear_ack(line: &str) -> Result<u32> {
     }
     Ok(bytes)
 }
+fn byte_field(line: &str, key: &str) -> Result<u8> {
+    field(line, key)?
+        .parse()
+        .map_err(|_| format!("设备字段 {key} 无效"))
+}
+fn vec3_i16(line: &str, key: &str) -> Result<[i16; 3]> {
+    let parts: Vec<_> = field(line, key)?.split(',').collect();
+    if parts.len() != 3 {
+        return Err(format!("传感器向量 {key} 长度无效"));
+    }
+    let mut out = [0i16; 3];
+    for (slot, part) in out.iter_mut().zip(parts) {
+        *slot = part
+            .parse()
+            .map_err(|_| format!("传感器向量 {key} 数值无效"))?;
+    }
+    Ok(out)
+}
+pub fn parse_sensors(line: &str, surface_pa: i32) -> Result<SensorSnapshot> {
+    let (init_part, read_part) = line
+        .strip_prefix("init ")
+        .and_then(|rest| rest.split_once("; "))
+        .ok_or("不支持的传感器即时读数格式")?;
+    let read_parts: Vec<_> = field(read_part, "read")?.split('/').collect();
+    if read_parts.len() != 3 {
+        return Err("传感器读取状态格式无效".into());
+    }
+    let read_acc = read_parts[0].parse().map_err(|_| "加速度读取状态无效")?;
+    let read_gyro = read_parts[1].parse().map_err(|_| "陀螺读取状态无效")?;
+    let read_mag = read_parts[2].parse().map_err(|_| "地磁读取状态无效")?;
+    let acc_raw = vec3_i16(read_part, "acc")?;
+    let gyro_raw = vec3_i16(read_part, "gyro")?;
+    let mag_raw = vec3_i16(read_part, "mag")?;
+    let pressure_pa: i32 = field(read_part, "pressure_pa")?
+        .parse()
+        .map_err(|_| "即时压力格式无效")?;
+    let temp_centi: i32 = field(read_part, "temp_centi")?
+        .parse()
+        .map_err(|_| "即时温度格式无效")?;
+    Ok(SensorSnapshot {
+        init_imu: byte_field(init_part, "imu")?,
+        init_mag: byte_field(init_part, "mag")?,
+        init_pressure: byte_field(init_part, "pressure")?,
+        init_flash: byte_field(init_part, "flash")?,
+        read_acc,
+        read_gyro,
+        read_mag,
+        acc_raw,
+        gyro_raw,
+        mag_raw,
+        acc_g: acc_raw.map(|v| f64::from(v) * LIVE_ACCEL_G_PER_LSB),
+        gyro_dps: gyro_raw.map(|v| f64::from(v) * LIVE_GYRO_DPS_PER_LSB),
+        mag_ut: mag_raw.map(|v| f64::from(v) * LIVE_MAG_UT_PER_LSB),
+        mag_fresh: boolean(read_part, "fresh")?,
+        pressure_pa,
+        temperature_c: f64::from(temp_centi) / 100.0,
+        surface_pa,
+        simulated: false,
+    })
+}
 
 pub struct Wire {
     link: Link,
     pending: VecDeque<u8>,
     faulted: bool,
+    surface_pa: i32,
 }
 impl Wire {
     fn new(link: Link) -> Self {
@@ -283,6 +369,7 @@ impl Wire {
             link,
             pending: VecDeque::new(),
             faulted: false,
+            surface_pa: Config::default().surface_pa,
         }
     }
     async fn line(&mut self) -> Result<String> {
@@ -414,6 +501,83 @@ pub struct Simulator {
     status: DeviceStatus,
     time_anchor: Option<(u64, Instant)>,
     log: Vec<u8>,
+    started: Instant,
+}
+fn sim_rotate_inverse(roll: f64, pitch: f64, yaw: f64, v: [f64; 3]) -> [f64; 3] {
+    let (cr, sr) = (roll.cos(), roll.sin());
+    let (cp, sp) = (pitch.cos(), pitch.sin());
+    let (cy, sy) = (yaw.cos(), yaw.sin());
+    // R^T = Rx(-roll) * Ry(-pitch) * Rz(-yaw)
+    let x1 = cy * v[0] + sy * v[1];
+    let y1 = -sy * v[0] + cy * v[1];
+    let z1 = v[2];
+    let x2 = cp * x1 - sp * z1;
+    let y2 = y1;
+    let z2 = sp * x1 + cp * z1;
+    [x2, cr * y2 + sr * z2, -sr * y2 + cr * z2]
+}
+impl Simulator {
+    fn live_sensors(&self) -> SensorSnapshot {
+        let elapsed = self.started.elapsed().as_secs_f64();
+        let cycle = elapsed % 18.0;
+        let depth_m = if cycle < 2.0 {
+            0.0
+        } else if cycle < 13.0 {
+            let u = (cycle - 2.0) / 11.0;
+            4.5 * (0.5 - 0.5 * (std::f64::consts::PI * u).cos())
+        } else if cycle < 15.0 {
+            4.5
+        } else {
+            let u = (cycle - 15.0) / 3.0;
+            4.5 * (0.5 + 0.5 * (std::f64::consts::PI * u).cos())
+        };
+        let roll = 0.32 * (elapsed * 0.85).sin();
+        let pitch = 0.24 * (elapsed * 0.62).cos();
+        let yaw = (elapsed * 0.35) % (2.0 * std::f64::consts::PI);
+        let rd = 0.32 * 0.85 * (elapsed * 0.85).cos();
+        let pd = -0.24 * 0.62 * (elapsed * 0.62).sin();
+        let yd = 0.35;
+        let acc_g = sim_rotate_inverse(roll, pitch, yaw, [0.0, 0.0, 1.0]);
+        let rad2deg = 180.0 / std::f64::consts::PI;
+        let gyro_dps = [
+            (rd - yd * pitch.sin()) * rad2deg,
+            (pd * roll.cos() + yd * roll.sin() * pitch.cos()) * rad2deg,
+            (-pd * roll.sin() + yd * roll.cos() * pitch.cos()) * rad2deg,
+        ];
+        let mag_unified = sim_rotate_inverse(roll, pitch, yaw, [24.0, 0.0, -38.0]);
+        // Native LIS2MDL is left-handed (-X flips into unified +X under default [-1, 2, 3]).
+        let mag_ut = [-mag_unified[0], mag_unified[1], mag_unified[2]];
+        let to_raw = |val: f64, lsb: f64| -> i16 {
+            (val / lsb)
+                .round()
+                .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16
+        };
+        let acc_raw = acc_g.map(|v| to_raw(v, LIVE_ACCEL_G_PER_LSB));
+        let gyro_raw = gyro_dps.map(|v| to_raw(v, LIVE_GYRO_DPS_PER_LSB));
+        let mag_raw = mag_ut.map(|v| to_raw(v, LIVE_MAG_UT_PER_LSB));
+        let surface_pa = self.parameters.config.surface_pa;
+        let pressure_pa = surface_pa + (depth_m * 997.0 * 9.80665).round() as i32;
+        SensorSnapshot {
+            init_imu: 0,
+            init_mag: 0,
+            init_pressure: 0,
+            init_flash: 0,
+            read_acc: 0,
+            read_gyro: 0,
+            read_mag: 0,
+            acc_raw,
+            gyro_raw,
+            mag_raw,
+            acc_g: acc_raw.map(|v| f64::from(v) * LIVE_ACCEL_G_PER_LSB),
+            gyro_dps: gyro_raw.map(|v| f64::from(v) * LIVE_GYRO_DPS_PER_LSB),
+            mag_ut: mag_raw.map(|v| f64::from(v) * LIVE_MAG_UT_PER_LSB),
+            mag_fresh: true,
+            pressure_pa,
+            temperature_c: 21.4 - depth_m * 0.12,
+            surface_pa,
+            simulated: true,
+        }
+    }
 }
 pub enum Device {
     Serial(Wire),
@@ -436,6 +600,7 @@ impl Device {
                 },
                 time_anchor: None,
                 log,
+                started: Instant::now(),
             })
         } else {
             if port.trim().is_empty() || port.len() > 256 {
@@ -559,6 +724,25 @@ impl Device {
             Self::Serial(wire) => {
                 let line = wire.exchange("config", "UWCONFIG ", 4).await?;
                 let result = parse_parameters(&line);
+                match result {
+                    Ok(params) => {
+                        wire.surface_pa = params.config.surface_pa;
+                        Ok(params)
+                    }
+                    Err(err) => {
+                        wire.faulted = true;
+                        Err(err)
+                    }
+                }
+            }
+        }
+    }
+    pub async fn sensors(&mut self) -> Result<SensorSnapshot> {
+        match self {
+            Self::Simulated(sim) => Ok(sim.live_sensors()),
+            Self::Serial(wire) => {
+                let line = wire.exchange("sensors", "init ", 2).await?;
+                let result = parse_sensors(&line, wire.surface_pa);
                 if result.is_err() {
                     wire.faulted = true;
                 }
@@ -1464,6 +1648,68 @@ mod tests {
         let mut wire = Wire::new(Link::tcp(&address.to_string()).await.unwrap());
         assert!(wire.read_sessions().await.is_err());
         assert!(wire.faulted);
+        server.await.unwrap();
+    }
+    #[test]
+    fn parses_and_validates_live_sensors_line() {
+        let line = "init imu=0 mag=0 pressure=0 flash=0; read=0/0/0 acc=0,-2048,2048 gyro=164,-82,0 mag=160,0,-253 fresh=1 pressure_pa=111102 temp_centi=2145";
+        let snap = parse_sensors(line, 101325).unwrap();
+        assert_eq!(snap.init_imu, 0);
+        assert_eq!(snap.read_acc, 0);
+        assert_eq!(snap.acc_raw, [0, -2048, 2048]);
+        assert!((snap.acc_g[2] - 1.0).abs() < 1e-6);
+        assert!((snap.mag_ut[0] - 24.0).abs() < 1e-6);
+        assert!(snap.mag_fresh);
+        assert_eq!(snap.pressure_pa, 111102);
+        assert!((snap.temperature_c - 21.45).abs() < 1e-6);
+        assert_eq!(snap.surface_pa, 101325);
+        assert!(!snap.simulated);
+        for bad in [
+            "init imu=0 mag=0 pressure=0 flash=0",
+            "init imu=0 mag=0 pressure=0 flash=0; read=0/0 acc=0,0,2048 gyro=0,0,0 mag=0,0,0 fresh=1 pressure_pa=101325 temp_centi=2100",
+            "init imu=0 mag=0 pressure=0 flash=0; read=0/0/0 acc=0,0 gyro=0,0,0 mag=0,0,0 fresh=1 pressure_pa=101325 temp_centi=2100",
+            "init imu=0 mag=0 pressure=0 flash=0; read=0/0/0 acc=0,0,2048 gyro=0,0,0 mag=0,0,0 fresh=2 pressure_pa=101325 temp_centi=2100",
+        ] {
+            assert!(parse_sensors(bad, 101325).is_err(), "{bad}");
+        }
+    }
+    #[tokio::test]
+    async fn serial_and_simulator_sensors_polling() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let (mut sim, _) = Device::connect("", true).await.unwrap();
+        let snap = sim.sensors().await.unwrap();
+        assert!(snap.simulated);
+        assert_eq!(snap.init_imu, 0);
+        assert!(snap.pressure_pa >= snap.surface_pa);
+        sim.close().await;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut reader = BufReader::new(reader);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "sensors\n");
+            writer
+                .write_all(b"init imu=0 mag=0 pressure=0 flash=0; read=0/0/0 acc=0,0,2048 ")
+                .await
+                .unwrap();
+            tokio::task::yield_now().await;
+            writer
+                .write_all(
+                    b"gyro=0,0,0 mag=-160,0,-253 fresh=1 pressure_pa=120900 temp_centi=2050\r\n",
+                )
+                .await
+                .unwrap();
+        });
+        let mut device = Device::Serial(Wire::new(Link::tcp(&address.to_string()).await.unwrap()));
+        let live = device.sensors().await.unwrap();
+        assert!(!live.simulated);
+        assert_eq!(live.pressure_pa, 120900);
+        assert!(!device.faulted());
+        device.close().await;
         server.await.unwrap();
     }
 }

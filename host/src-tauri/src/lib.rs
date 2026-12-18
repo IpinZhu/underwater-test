@@ -8,9 +8,10 @@ use tauri::{
 };
 use tokio::sync::{watch, Mutex as AsyncMutex};
 use zjc_device::{
-    Config, Connection, ControlResult, Device, DeviceStatus, Parameters, SessionList, TimeStatus,
+    Config, Connection, ControlResult, Device, DeviceStatus, Parameters, SensorSnapshot,
+    SessionList, TimeStatus,
 };
-use zjc_log::LogView;
+use zjc_log::{DepthSeries, LogView};
 
 type Result<T> = std::result::Result<T, String>;
 struct AppState {
@@ -129,6 +130,17 @@ async fn device_status(state: State<'_, AppState>) -> Result<DeviceStatus> {
         .as_mut()
         .ok_or("设备未连接；请重新连接")?
         .status()
+        .await;
+    clear_fault(&mut guard).await;
+    result
+}
+#[tauri::command]
+async fn read_sensors(state: State<'_, AppState>) -> Result<SensorSnapshot> {
+    let mut guard = state.device.lock().await;
+    let result = guard
+        .as_mut()
+        .ok_or("设备未连接；请重新连接")?
+        .sensors()
         .await;
     clear_fault(&mut guard).await;
     result
@@ -267,6 +279,17 @@ async fn analysis_data(session: u32, state: State<'_, AppState>) -> Result<tauri
         .map_err(|e| e.to_string())??;
     Ok(tauri::ipc::Response::new(packet))
 }
+#[tauri::command]
+async fn session_depth(
+    density: f64,
+    session: u32,
+    state: State<'_, AppState>,
+) -> Result<DepthSeries> {
+    let bytes = state.log()?;
+    tokio::task::spawn_blocking(move || zjc_log::depth_series(&bytes, density, session))
+        .await
+        .map_err(|e| e.to_string())?
+}
 
 #[tauri::command]
 async fn export_csv(
@@ -337,6 +360,7 @@ pub fn run() {
             device_status,
             list_sessions,
             clear_device_logs,
+            read_sensors,
             time_status,
             sync_time,
             control,
@@ -345,6 +369,7 @@ pub fn run() {
             load_log,
             view_log,
             analysis_data,
+            session_depth,
             export_csv,
             save_raw,
             run_log::log_file_path,

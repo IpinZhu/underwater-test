@@ -49,6 +49,26 @@ pub struct LogRow {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DepthPoint {
+    pub time: f64,
+    pub depth_m: f64,
+    pub pressure_pa: f64,
+    pub temperature_c: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DepthSeries {
+    pub session: u32,
+    pub density: f64,
+    pub surface_pa: Option<i32>,
+    pub points: Vec<DepthPoint>,
+    pub invalid_time: usize,
+    pub invalid_pressure: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LogView {
     pub selected_session: Option<u32>,
     pub utc_start_ms: Option<u64>,
@@ -543,6 +563,55 @@ pub fn analysis_packet(data: &[u8], session: u32) -> Result<Vec<u8>, String> {
     packet.extend_from_slice(&json);
     packet.extend_from_slice(&records);
     Ok(packet)
+}
+
+/// Complete depth timeline for a single session (without plot decimation) for 3D descent replay.
+pub fn depth_series(data: &[u8], density: f64, session: u32) -> Result<DepthSeries, String> {
+    let scan = scan(data, density)?;
+    let selected = selected_session(&scan, Some(session))?;
+    let meta = scan.metadata.get(&session).and_then(|m| m.as_ref());
+    let mut points = Vec::new();
+    let mut invalid_time = 0usize;
+    let mut invalid_pressure = 0usize;
+    visit_rows(data, selected, &scan.metadata, density, |kind, row| {
+        if kind != 4 {
+            return Ok(());
+        }
+        if row.time_us > 600_000_000 {
+            invalid_time += 1;
+            return Ok(());
+        }
+        let (Some(depth_m), Some(pressure_pa), Some(temperature_c)) =
+            (row.depth_m, row.pressure_pa, row.temperature_c)
+        else {
+            invalid_pressure += 1;
+            return Ok(());
+        };
+        if ![depth_m, pressure_pa, temperature_c]
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            invalid_pressure += 1;
+            return Ok(());
+        }
+        points.push(DepthPoint {
+            time: f64::from(row.time_us) / 1_000_000.0,
+            depth_m,
+            pressure_pa,
+            temperature_c,
+        });
+        Ok(())
+    })?;
+    points.sort_by(|a, b| a.time.total_cmp(&b.time));
+    points.dedup_by(|a, b| a.time == b.time);
+    Ok(DepthSeries {
+        session,
+        density,
+        surface_pa: meta.map(|m| m.surface_pa),
+        points,
+        invalid_time,
+        invalid_pressure,
+    })
 }
 
 pub fn decode(data: &[u8], density: f64, session: Option<u32>) -> Result<LogView, String> {
