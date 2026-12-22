@@ -87,7 +87,7 @@ jobs:
         with:
           projectPath: host
           tagName: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-          releaseName: 'ZJC Underwater Recorder ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}'
+          releaseName: "ZJC Underwater Recorder ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
           releaseBody: |
             ## 安装包说明
             - **Windows**：下载免安装单文件 `ZJC-Recorder-windows-x64.exe`（双击直接运行），或下载 `*-setup.exe` 安装程序。
