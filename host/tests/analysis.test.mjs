@@ -4,8 +4,8 @@ import { DEFAULT_OPTIONS, COLUMNS } from '../src/analysis/types.ts';
 import { decodePacket, demoPacket, encodePacket } from '../src/analysis/packet.ts';
 import { analyze, analysisCsv, estimateGyroBias, filterStream, validateMap } from '../src/analysis/engine.ts';
 import { fitMagnetometer, correctMag, validateCalibration } from '../src/analysis/calibration.ts';
-import { DEG, compass, euler, inverseRotate, mv, norm, qEuler, wrap } from '../src/analysis/math.ts';
-import { LiveAttitudeTracker, bodyToNed, demoDepthSeries, nwuToNed, sampleDepthAtTime, samplePoseAtTime } from '../src/analysis/descent.ts';
+import { DEG, compass, euler, inverseRotate, mv, norm, qEuler, qmul, wrap } from '../src/analysis/math.ts';
+import { LiveAttitudeTracker, applyAttitudeCalibration, applyCalibrationToPose, bodyToNed, calibrateStaticSnapshots, computePoseCalibration, demoDepthSeries, nwuToNed, sampleDepthAtTime, samplePoseAtTime } from '../src/analysis/descent.ts';
 
 const opts=(extra={})=>({...structuredClone(DEFAULT_OPTIONS),axesConfirmed:true,allowUncalibrated:true,filter:'none',from:0,to:3,...extra});
 function stream(samples){return {t:Float64Array.from(samples.map(s=>s[0])),v:Float64Array.from(samples.flatMap(s=>s.slice(1,4))),flags:new Uint8Array(samples.length)};}
@@ -166,4 +166,53 @@ test('live attitude tracker fuses sensors snapshots and computes downward depth'
   angularNear(pose.yawDeg,35,0.1);
   assert.equal(pose.accUsed,true);
   assert.equal(pose.magUsed,true);
+});
+test('SO(3) attitude calibration levels mounting tilt without roll/pitch cross-coupling during pure yaw',()=>{
+  const q0=qEuler(18*DEG,-12*DEG,47*DEG);
+  const full=computePoseCalibration(q0,true,'pose-tare');
+  const zeroed=euler(applyAttitudeCalibration(q0,full));
+  near(zeroed[0]/DEG,0,1e-6);
+  near(zeroed[1]/DEG,0,1e-6);
+  near(zeroed[2]/DEG,0,1e-6);
+  // Rotate the tilted-mounted board horizontally by +60 deg around world Z: roll & pitch must remain 0.
+  const qYawed=qmul(qEuler(0,0,60*DEG),q0);
+  const afterYaw=euler(applyAttitudeCalibration(qYawed,full));
+  near(afterYaw[0]/DEG,0,1e-6);
+  near(afterYaw[1]/DEG,0,1e-6);
+  angularNear(afterYaw[2]/DEG,60,1e-4);
+  // Level-only mode keeps world heading while zeroing roll and pitch.
+  const levelOnly=computePoseCalibration(q0,false,'pose-tare');
+  const leveled=euler(applyAttitudeCalibration(q0,levelOnly));
+  near(leveled[0]/DEG,0,1e-6);
+  near(leveled[1]/DEG,0,1e-6);
+  assert(Math.abs(leveled[2]/DEG)>10);
+});
+test('static live calibration estimates gyro bias and mounting alignment, and rejects motion',()=>{
+  const qMount=qEuler(14*DEG,-9*DEG,28*DEG);
+  const acc=inverseRotate(qMount,[0,0,1]);
+  const magU=inverseRotate(qMount,[24,0,-38]);
+  const trueBias=[1.25,-0.8,0.45];
+  const makeSnap=(gyroExtra=[0,0,0],accExtra=[0,0,0])=>({
+    initImu:0,initMag:0,initPressure:0,initFlash:0,readAcc:0,readGyro:0,readMag:0,
+    accRaw:[0,0,0],gyroRaw:[0,0,0],magRaw:[0,0,0],
+    accG:acc.map((v,i)=>v+accExtra[i]),
+    gyroDps:trueBias.map((v,i)=>v+gyroExtra[i]),
+    magUt:[-magU[0],magU[1],magU[2]],
+    magFresh:true,pressurePa:101325,temperatureC:22,surfacePa:101325,simulated:false,
+  });
+  const staticBurst=Array.from({length:20},(_,i)=>makeSnap([(i%2?0.05:-0.05),0,0],[0,0,(i%2?0.002:-0.002)]));
+  const cal=calibrateStaticSnapshots(staticBurst,{imuMap:[1,2,3],magMap:[-1,2,3],calibration:null,useMagnetometer:true,zeroYaw:true});
+  assert.equal(cal.samples,20);
+  near(cal.gyroBias[0],1.25,1e-3);
+  near(cal.gyroBias[1],-0.8,1e-3);
+  near(cal.gyroBias[2],0.45,1e-3);
+  const tracker=new LiveAttitudeTracker();
+  const rawPose=tracker.update(staticBurst[0],1000,{imuMap:[1,2,3],magMap:[-1,2,3],calibration:null,gyroBias:cal.gyroBias,density:997,useMagnetometer:true});
+  const aligned=applyCalibrationToPose(rawPose,cal);
+  near(aligned.rollDeg,0,0.2);
+  near(aligned.pitchDeg,0,0.2);
+  angularNear(aligned.yawDeg,0,0.2);
+  // Shaking burst must be rejected instead of producing bad bias.
+  const movingBurst=Array.from({length:20},(_,i)=>makeSnap([i%2?15:-15,0,0]));
+  assert.throws(()=>calibrateStaticSnapshots(movingBurst,{imuMap:[1,2,3],magMap:[-1,2,3],calibration:null,useMagnetometer:true,zeroYaw:true}),/晃动/);
 });

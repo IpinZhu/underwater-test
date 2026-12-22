@@ -27,6 +27,8 @@
 .descent-time-text{font-size:13px;color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
 .descent-note{margin-top:10px;font-size:13px;line-height:1.75;color:var(--muted);overflow-wrap:anywhere}
 .descent-note code{background:var(--input);border-radius:4px;padding:1px 4px;color:var(--text)}
+.descent-cal-banner{margin-top:10px;padding:9px 12px;border:1px solid color-mix(in srgb,var(--green) 30%,var(--border));border-radius:8px;background:var(--soft);color:var(--soft-text);font-size:13px;line-height:1.7;overflow-wrap:anywhere}
+.descent-cal-banner.error{border-color:color-mix(in srgb,var(--error) 35%,var(--border));background:var(--error-bg);color:var(--error)}
 .descent-error{color:var(--error)}
 .descent-warnings{padding-left:18px;margin:8px 0 0;font-size:13px;line-height:1.7;color:var(--muted)}
 @media(max-width:900px){.descent-readouts{grid-template-columns:repeat(3,minmax(0,1fr))}}

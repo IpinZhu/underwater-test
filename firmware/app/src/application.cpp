@@ -497,7 +497,7 @@ void Application::flash_test() {
 }
 void Application::run() {
     board::initialize(config::uart_baud);
-    text("\r\nUnderwater recorder v0.1; 115200 8N1; initialization may scan existing Flash\r\n");
+    text("\r\nUnderwater recorder v0.1; 460800 8N1; initialization may scan existing Flash\r\n");
     serial_.poll();
     flash_status_ = flash_.initialize();
     if (good(flash_status_)) {

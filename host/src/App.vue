@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
-import { Activity, Cable, Check, ChevronRight, CircleHelp, Cpu, Download, FileDown, FolderOpen, HardDrive, Moon, Play, RefreshCw, Save, Settings2, SlidersHorizontal, Square, Sun, Terminal, Trash2, Unplug, Waves, X, AlertTriangle, CheckCircle2 } from 'lucide-vue-next';
+import { Activity, Cable, Check, ChevronDown, ChevronRight, CircleHelp, Cpu, Download, FileDown, FolderOpen, HardDrive, Moon, Play, RefreshCw, Save, Settings2, SlidersHorizontal, Square, Sun, Terminal, Trash2, Unplug, Waves, X, AlertTriangle, CheckCircle2 } from 'lucide-vue-next';
 import SignalChart from './SignalChart.vue';
 import HelpTip from './HelpTip.vue';
 import AnalysisPanel from './AnalysisPanel.vue';
@@ -10,7 +10,33 @@ import { useRunLog } from './useRunLog';
 
 const tab = ref<'data' | 'parameters' | 'analysis'>('data');
 const dark = ref(false), connected = ref(false);
-const port = ref(''), endpoints = ref<Endpoint[]>([]), busy = ref(''), cancelling = ref(false);
+const port = ref(''), endpoints = ref<Endpoint[]>([]), portMenuOpen = ref(false), portPickerRef = ref<HTMLElement>(), busy = ref(''), cancelling = ref(false);
+function portPriority(id: string): number {
+  if (/ttyUSB|ttyACM|cu\.usb|cu\.wch|cu\.SLAB|COM\d+/i.test(id)) return 0;
+  if (/usb|serial|uart/i.test(id)) return 1;
+  return 2;
+}
+const sortedEndpoints = computed(() =>
+  [...endpoints.value].sort((a, b) => portPriority(a.id) - portPriority(b.id) || a.id.localeCompare(b.id, undefined, { numeric: true })),
+);
+function selectPort(id: string) {
+  port.value = id;
+  portMenuOpen.value = false;
+}
+async function togglePortMenu() {
+  if (connected.value || !free.value || !desktop) return;
+  portMenuOpen.value = !portMenuOpen.value;
+  if (portMenuOpen.value && endpoints.value.length === 0) {
+    try {
+      endpoints.value = await api.discover();
+    } catch {}
+  }
+}
+function handleDocumentPointerDown(event: PointerEvent) {
+  if (portMenuOpen.value && portPickerRef.value && !portPickerRef.value.contains(event.target as Node)) {
+    portMenuOpen.value = false;
+  }
+}
 const status = ref<DeviceStatus>(), timeStatus = ref<TimeStatus>(), view = ref<LogView>(), progress = ref<Progress>({ received: 0, total: 0 });
 const deviceSessions = ref<DeviceSession[]>([]), sessionsTruncated = ref(false), selectedDownloadIds = ref<number[]>([]), showClearConfirm = ref(false);
 const deviceParams = ref<Parameters>();
@@ -42,12 +68,14 @@ const statusPoller = createStatusPoller({
     const prevEnd = status.value?.end, prevState = status.value?.state;
     const nextStatus = await api.status();
     const nextTime = await api.timeStatus();
+    const nextParams = deviceParams.value ? null : await api.read();
     let nextSessions: SessionList | null = null;
     if (nextStatus.state === 'idle' && (nextStatus.end !== prevEnd || prevState !== 'idle')) {
       nextSessions = await api.sessions();
     }
     if (disposed || !connected.value) return;
     status.value = nextStatus; timeStatus.value = nextTime; lastStatusAt.value = Date.now();
+    if (nextParams) setParameters(nextParams, true);
     if (nextSessions) applyDeviceSessions(nextSessions, nextStatus.end === prevEnd);
   },
   async onError(error) {
@@ -118,20 +146,26 @@ function setParameters(params: Parameters, replace = false) {
 }
 function restoreDraft() { if (deviceParams.value) Object.assign(draft, deviceParams.value); }
 async function connect() {
+  portMenuOpen.value = false;
   const disconnecting = connected.value;
-  await task(connected.value ? '断开连接' : '连接与握手', async () => {
+  await task(connected.value ? '断开连接' : '连接设备', async () => {
     if (disconnecting) {
       await api.disconnect(); clearConnectionState();
       notify('已断开设备；已读取的日志仍保留在工作台。');
     } else {
-      const result = await api.connect(port.value.trim());
-      setParameters(result.parameters, true); status.value = result.status; timeStatus.value = result.timeStatus; applyDeviceSessions(result.sessions); lastStatusAt.value = Date.now(); connected.value = true;
-      notify('设备握手成功，已读取当前状态与参数。');
+      await api.connect(port.value.trim());
+      connected.value = true;
+      notify('串口已打开（460800 8N1），正在读取设备状态与参数。');
     }
   });
+  if (!disconnecting && connected.value) statusPoller.trigger();
 }
 async function scan() {
-  await task('扫描串口', async () => { endpoints.value = await api.discover(); if (!port.value && endpoints.value.length) port.value = endpoints.value[0].id; notify(`发现 ${endpoints.value.length} 个串口；也可以手动填写端口。`); });
+  await task('扫描串口', async () => {
+    endpoints.value = await api.discover();
+    if (!port.value && sortedEndpoints.value.length) port.value = sortedEndpoints.value[0].id;
+    notify(`发现 ${endpoints.value.length} 个串口；可点击输入框右侧下拉箭头选择，或手动填写端口。`);
+  });
 }
 async function refresh() {
   await task('读取状态', async () => {
@@ -282,15 +316,16 @@ function toggleTheme() {
 }
 onMounted(() => {
   try { const theme = localStorage.getItem('zjc-theme'); dark.value = theme ? theme === 'dark' : window.matchMedia('(prefers-color-scheme: dark)').matches; } catch {}
+  document.addEventListener('pointerdown', handleDocumentPointerDown);
   if (desktop) {
     void api.discover().then(list => {
       endpoints.value = list;
-      if (!port.value && list.length) port.value = list[0].id;
+      if (!port.value && sortedEndpoints.value.length) port.value = sortedEndpoints.value[0].id;
     }).catch(() => {});
   }
   log(desktop ? '桌面工作台就绪；通过 USB 转串口连接后先检查状态和配置。' : '请启动 Tauri 桌面应用以连接 USB 转串口并解析原始日志。');
 });
-onUnmounted(() => { disposed = true; statusPoller.stop(); void api.disconnect().catch(() => {}); });
+onUnmounted(() => { disposed = true; document.removeEventListener('pointerdown', handleDocumentPointerDown); statusPoller.stop(); void api.disconnect().catch(() => {}); });
 </script>
 
 <template>
@@ -308,7 +343,7 @@ onUnmounted(() => { disposed = true; statusPoller.stop(); void api.disconnect().
       <main class="main">
         <div class="page-heading"><div><div class="eyebrow">UNDERWATER RECORDER</div><p>{{tab==='data'?'下载与回看实验记录，用曲线观察，用 CSV 继续分析。':tab==='parameters'?'空闲时调整设备行为，应用、确认，再保存。':'完整采样记录 · 地磁校准 · 姿态融合与结果导出'}}</p></div><span class="outlined-badge"><Cpu :size="14"/>STM32 · UWPG v1</span></div>
         <div v-if="notice" class="notice" :class="{error:noticeError}" role="status"><AlertTriangle v-if="noticeError" :size="18"/><CheckCircle2 v-else :size="18"/><span>{{notice}}</span><button aria-label="关闭提示" @click="notice=''"><X :size="16"/></button></div>
-        <div class="device-strip"><div class="device-icon"><Cpu :size="23"/></div><div><strong>{{connected?'ZJC 水下记录仪':'设备尚未连接'}}</strong><span>{{connected?port+' · USART1 / 115200 8N1':'可连接设备读取日志，也可离线打开已有文件'}}</span></div><span class="connection-pill" :class="{online:connected}"><span class="tiny-dot"></span>{{stateLabel}}</span></div>
+        <div class="device-strip"><div class="device-icon"><Cpu :size="23"/></div><div><strong>{{connected?'ZJC 水下记录仪':'设备尚未连接'}}</strong><span>{{connected?port+' · USART1 / 460800 8N1':'可连接设备读取日志，也可离线打开已有文件'}}</span></div><span class="connection-pill" :class="{online:connected}"><span class="tiny-dot"></span>{{stateLabel}}</span></div>
         <template v-if="tab==='data'">
           <section class="card data-actions"><div class="section-title"><HardDrive :size="19"/><strong>实验日志</strong><span v-if="view" class="subtle-tag">UWPG</span></div><p class="description">{{source || '尚未加载日志。设备空闲时可按组选择性读取或读取全部记录，也可打开本地 .bin 文件。'}}</p>
             <div v-if="connected" class="session-picker">
@@ -338,7 +373,7 @@ onUnmounted(() => { disposed = true; statusPoller.stop(); void api.disconnect().
             <div class="button-row"><button class="soft-button" :disabled="!canDownload" :title="!connected?'请先连接设备':!idle?'设备空闲时可下载':!(status?.end)?'设备暂无数据':deviceSessions.length&&!selectedDownloadIds.length?'请至少选择一组数据':'下载所选或全部实验数据（自动保存原始 .bin 到本地）'" @click="readLog"><Download :size="16"/>{{downloadButtonLabel}}</button><button class="secondary" :disabled="!desktop||!free" :title="desktop?'打开原始 Flash 日志':'浏览器不支持原始日志解析，请使用桌面应用'" @click="fileInput?.click()"><FolderOpen :size="16"/>打开本地日志</button><button class="secondary" :disabled="!view||!desktop||!free" title="另存未修改的原始二进制日志" @click="saveRaw"><Save :size="16"/>保存原始文件</button><button class="secondary" :disabled="!view||!free" @click="exportCsv"><FileDown :size="16"/>导出 CSV</button><button class="danger-button" :disabled="!canClearDevice" :title="!connected?'请先连接设备':!idle?'设备空闲时可清空数据':!(status?.end)?'设备中暂无数据可清空':'清空设备 Flash 中的全部历史实验数据（保留已保存配置）'" @click="showClearConfirm=true"><Trash2 :size="16"/>清空设备数据</button></div><input ref="fileInput" type="file" accept=".bin,application/octet-stream" hidden @change="openLog">
             <div v-if="desktop" class="auto-save-bar"><span :title="lastSavedPath">{{lastSavedPath ? `已自动保存：${lastSavedPath}` : '读取设备日志时默认自动保存原始 .bin 到本地下载目录（zjc-recorder/），不覆盖旧文件'}}</span><button class="text-button" :disabled="!free" @click="openDownloadFolder"><FolderOpen :size="15"/>打开下载目录</button></div>
             <p v-else class="footnote">USB 转串口连接与原始日志打开 / 保存需在 Tauri 桌面应用中使用。</p>
-            <div v-if="busy==='下载日志'" class="download-progress"><div><strong>{{cancelling?'正在取消并关闭链路…':'正在分块下载…'}}</strong><span>{{fmtBytes(progress.received)}} / {{fmtBytes(progress.total)}} · {{progressPercent.toFixed(0)}}%</span></div><progress :value="progress.received" :max="progress.total||1"></progress><div><span>115200 波特率下，20 MiB 约需 30 分钟；取消后请等待一秒再重新连接。</span><button :disabled="cancelling" class="text-button" @click="cancelDownload">取消下载</button></div></div>
+            <div v-if="busy==='下载日志'" class="download-progress"><div><strong>{{cancelling?'正在取消并关闭链路…':'正在分块下载…'}}</strong><span>{{fmtBytes(progress.received)}} / {{fmtBytes(progress.total)}} · {{progressPercent.toFixed(0)}}%</span></div><progress :value="progress.received" :max="progress.total||1"></progress><div><span>460800 波特率下，20 MiB 约需 8 分钟；取消后请等待一秒再重新连接。</span><button :disabled="cancelling" class="text-button" @click="cancelDownload">取消下载</button></div></div>
             <div v-if="busy==='清空设备数据'" class="download-progress"><div><strong>正在清空设备 Flash 数据…</strong><span>{{fmtBytes(progress.received)}} / {{fmtBytes(progress.total)}} · {{progressPercent.toFixed(0)}}%</span></div><progress :value="progress.received" :max="progress.total||1"></progress><div><span>仅擦除实验日志区并保留已保存配置；清空期间请保持供电，切勿断电或贴近磁铁。</span></div></div>
           </section>
           <div class="metrics"><div class="metric"><span class="metric-label">有效记录</span><div class="metric-value">{{view?.recordCount.toLocaleString()??'—'}}<small>条</small></div><p class="metric-note">当前所选会话 · 不含绘图降采样</p></div><div class="metric"><span class="metric-label">记录会话</span><div class="metric-value">{{view?.sessions.length??'—'}}<small>轮</small></div><p class="metric-note">每轮时间单独从 start 起算</p></div><div class="metric"><span class="metric-label">CRC 有效页</span><div class="metric-value">{{view?.validPages.toLocaleString()??'—'}}<small>页</small></div><p class="metric-note">原始数据按 256 字节校验</p></div><div class="metric" :class="{attention:!!view?.rejectedPages}"><span class="metric-label">拒绝页</span><div class="metric-value">{{view?.rejectedPages.toLocaleString()??'—'}}<small>页</small></div><p class="metric-note">损坏 / 不完整页不进入 CSV</p></div></div>
@@ -373,7 +408,7 @@ onUnmounted(() => { disposed = true; statusPoller.stop(); void api.disconnect().
         <AnalysisPanel :key="datasetVersion" v-show="tab==='analysis'" :loaded="!!view" :sessions="view?.sessions??[]" :selected-session="view?.selectedSession??null" :source="source" :dark="dark" :connected="connected" :device-busy="!!busy" :density="appliedDensity" :surface-pa="deviceParams?.surfacePa??draft.surfacePa" @open-data="tab='data'" @log="log"/>
       </main>
       <aside class="sidebar">
-        <section class="card"><div class="card-heading"><div class="section-title"><Settings2 :size="18"/><strong>设备连接</strong></div><span class="subtle-tag">USB 转串口</span></div><div class="connection-body"><label class="field-heading" for="port">串口端口 · 可手动输入</label><div class="endpoint-row"><input id="port" v-model="port" list="serial-ports" placeholder="例如 /dev/ttyACM0 或 COM5" :disabled="connected||!free||!desktop"><datalist id="serial-ports"><option v-for="endpoint in endpoints" :key="endpoint.id" :value="endpoint.id">{{endpoint.name}}</option></datalist><button class="refresh" :disabled="connected||!free||!desktop" title="扫描串口" aria-label="扫描串口" @click="scan"><RefreshCw :size="17" :class="{spinning:busy==='扫描串口'}"/></button></div><div class="serial-info"><span>115200 baud</span><span>8 数据位 · 无校验 · 1 停止位</span></div><p class="connection-help">使用 3.3 V 逻辑串口，TX/RX 交叉并共地。连接时确认 UWREC 协议，不自动开始记录。</p><button class="connect-button" :disabled="!free||!desktop||(!connected&&!port.trim())" @click="connect"><Unplug v-if="connected" :size="17"/><Cable v-else :size="17"/>{{busy==='连接与握手'?'正在握手…':connected?'断开设备':'连接设备'}}</button></div></section>
+        <section class="card connection-card"><div class="card-heading"><div class="section-title"><Settings2 :size="18"/><strong>设备连接</strong></div><span class="subtle-tag">USB 转串口</span></div><div class="connection-body"><label class="field-heading" for="port">串口端口 · 下拉选择或手动输入</label><div class="endpoint-row"><div ref="portPickerRef" class="port-picker"><input id="port" v-model="port" placeholder="例如 /dev/ttyUSB0 或 COM5" :disabled="connected||!free||!desktop" @keydown.escape="portMenuOpen=false"><button type="button" class="port-toggle" :disabled="connected||!free||!desktop" title="下拉选择串口" aria-label="下拉选择串口" :aria-expanded="portMenuOpen" @click="togglePortMenu"><ChevronDown :size="16" :class="{open:portMenuOpen}"/></button><div v-if="portMenuOpen&&!connected" class="port-menu" role="listbox"><button v-for="endpoint in sortedEndpoints" :key="endpoint.id" type="button" class="port-option" :class="{active:port===endpoint.id}" role="option" :aria-selected="port===endpoint.id" @click="selectPort(endpoint.id)"><span>{{endpoint.id}}</span><Check v-if="port===endpoint.id" :size="14"/></button><p v-if="!sortedEndpoints.length" class="port-empty">暂无可用串口，请点击右侧按钮重新扫描或手动输入。</p></div></div><button class="refresh" :disabled="connected||!free||!desktop" title="扫描串口" aria-label="扫描串口" @click="scan"><RefreshCw :size="17" :class="{spinning:busy==='扫描串口'}"/></button></div><div class="serial-info"><span>460800 baud</span><span>8 数据位 · 无校验 · 1 停止位</span></div><p class="connection-help">使用 3.3 V 逻辑串口，TX/RX 交叉并共地。直接打开串口，不执行握手，不自动开始记录。</p><button class="connect-button" :disabled="!free||!desktop||(!connected&&!port.trim())" @click="connect"><Unplug v-if="connected" :size="17"/><Cable v-else :size="17"/>{{busy==='连接设备'?'正在连接…':connected?'断开设备':'连接设备'}}</button></div></section>
         <section class="card session-card"><div class="section-title"><Cpu :size="18"/><strong>设备状态</strong><HelpTip id="device-status-help" label="设备状态">连接后每 2 秒自动读取设备状态、Flash 空间和 UTC；下载或执行其他操作时暂停刷新。断开连接后停止刷新。停止记录后，请等待状态变为空闲，并确认错误计数后再断电。</HelpTip><span class="subtle-tag status-auto-state" :title="lastStatusAt?'最后更新：'+new Date(lastStatusAt).toLocaleTimeString('zh-CN',{hour12:false}):'等待设备连接'">{{connected?(busy?'刷新暂停':'自动刷新'):'未连接'}}</span><button class="icon-button" :disabled="!connected||!free" title="刷新状态" aria-label="刷新状态" @click="refresh"><RefreshCw :size="15"/></button></div>
           <div class="flash-storage" :class="{'flash-full':flashUsage?.remaining===0}">
             <div class="flash-storage-heading"><span class="flash-storage-label">Flash 剩余空间<HelpTip id="flash-storage-help" label="Flash 空间">日志区容量 {{(LOG_CAPACITY_BYTES/1048576).toFixed(3)}} MiB，不含 4 KiB 配置区。剩余空间根据设备返回的日志末地址计算，连接后随设备状态自动刷新。记录过程中尚未写入的队列数据不计入已用空间。</HelpTip></span><strong class="flash-free" :title="flashUsage?flashUsage.remaining.toLocaleString()+' 字节剩余':''">{{flashUsage?fmtBytes(flashUsage.remaining):'—'}}</strong></div>

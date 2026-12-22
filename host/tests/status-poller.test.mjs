@@ -93,3 +93,14 @@ test('a communication failure stops automatic retries until explicitly restarted
   assert.equal(reads, 2);
   assert.equal(calls.failures, 2);
 });
+
+test('trigger runs an immediate poll without waiting for the first interval', async t => {
+  const { poller, calls } = setup(t);
+  poller.start();
+  poller.trigger();
+  await poller.waitUntilIdle();
+  assert.equal(calls.reads, 1);
+  t.mock.timers.tick(2000);
+  await poller.waitUntilIdle();
+  assert.equal(calls.reads, 2);
+});

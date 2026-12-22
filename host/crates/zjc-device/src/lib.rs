@@ -4,10 +4,10 @@ use std::{
     collections::VecDeque,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at, Instant as TokioInstant};
 
 pub const LOG_LIMIT: u32 = 32 * 1024 * 1024 - 4096;
-pub const SERIAL_BAUD: u32 = 115_200;
+pub const SERIAL_BAUD: u32 = 460_800;
 const UTC_MIN_MS: u64 = 1_577_836_800_000;
 const UTC_MAX_MS_EXCLUSIVE: u64 = 4_102_444_800_000;
 const CHUNK: u32 = 8192;
@@ -110,14 +110,6 @@ pub struct SessionList {
 pub struct DownloadRange {
     pub start: u32,
     pub end: u32,
-}
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Connection {
-    pub parameters: Parameters,
-    pub status: DeviceStatus,
-    pub time_status: TimeStatus,
-    pub sessions: SessionList,
 }
 #[derive(Serialize)]
 pub struct ControlResult {
@@ -497,44 +489,19 @@ impl Wire {
 
 pub struct Device(Wire);
 impl Device {
-    pub async fn connect(port: &str) -> Result<(Self, Connection)> {
+    pub async fn connect(port: &str) -> Result<Self> {
         if port.trim().is_empty() || port.len() > 256 {
             return Err("请选择或输入串口".into());
         }
         let mut link = Link::serial(port, SERIAL_BAUD)
             .await
             .map_err(|e| format!("打开串口失败：{e}"))?;
-        // Discard stale bytes buffered by USB-UART/DAPLink before handshake.
-        while let Ok(Ok(_)) = timeout(Duration::from_millis(50), link.receive()).await {}
-        let mut device = Self(Wire::new(link));
-        let result = async {
-            let line = device.0.exchange("info", "UWREC ", 120).await?;
-            if !line.starts_with("UWREC 1 ") || number(&line, "log_limit")? != LOG_LIMIT {
-                return Err("设备型号、协议版本或 Flash 布局不匹配，请更新配套固件".into());
-            }
-            let parameters = device.parameters().await?;
-            let status = device.status().await?;
-            let time_status = device.time_status().await?;
-            let sessions = if status.state == "idle" {
-                device.list_sessions().await?
-            } else {
-                SessionList::default()
-            };
-            Ok(Connection {
-                parameters,
-                status,
-                time_status,
-                sessions,
-            })
-        }
-        .await;
-        match result {
-            Ok(info) => Ok((device, info)),
-            Err(e) => {
-                device.close().await;
-                Err(e)
-            }
-        }
+        // Send a bare newline to clear any stale MCU RX discard/partial-line state,
+        // then briefly drain buffered bytes within a strict 50 ms budget without handshaking.
+        let _ = link.send(b"\n").await;
+        let deadline = TokioInstant::now() + Duration::from_millis(50);
+        while let Ok(Ok(_)) = timeout_at(deadline, link.receive()).await {}
+        Ok(Self(Wire::new(link)))
     }
     pub fn faulted(&self) -> bool {
         self.0.faulted

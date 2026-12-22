@@ -14,8 +14,8 @@ use tauri::{
 };
 use tokio::sync::{watch, Mutex as AsyncMutex};
 use zjc_device::{
-    Config, Connection, ControlResult, Device, DeviceStatus, Parameters, SensorSnapshot,
-    SessionList, TimeStatus,
+    Config, ControlResult, Device, DeviceStatus, Parameters, SensorSnapshot, SessionList,
+    TimeStatus,
 };
 use zjc_log::{DepthSeries, LogView};
 
@@ -72,18 +72,18 @@ async fn discover() -> Result<Vec<host_transport::Endpoint>> {
         .map_err(|e| e.to_string())
 }
 #[tauri::command]
-async fn connect_device(port: String, state: State<'_, AppState>) -> Result<Connection> {
+async fn connect_device(port: String, state: State<'_, AppState>) -> Result<()> {
     let mut cancel = state.cancel.subscribe();
     let mut guard = state.device.lock().await;
     if guard.is_some() {
         return Err("请先断开当前设备".into());
     }
-    let (device, info) = tokio::select! {
+    let device = tokio::select! {
         result = Device::connect(&port) => result?,
         _ = cancel.changed() => return Err("连接已取消".into()),
     };
     *guard = Some(device);
-    Ok(info)
+    Ok(())
 }
 #[tauri::command]
 async fn disconnect(state: State<'_, AppState>) -> Result<()> {

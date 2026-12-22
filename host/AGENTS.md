@@ -27,9 +27,9 @@ Rust DTO 使用 camelCase 输出到 TypeScript。修改字段时同步 `zjc-log`
 
 ## 设备协议（必须与固件同步）
 
-串口 115200/8N1，ASCII 换行命令。连接必须先 `info`：
+串口 460800/8N1，ASCII 换行命令。连接时直接打开串口（发送空换行清理残留行状态后短暂排空，不执行阻塞式 `info` 握手），连接后由状态轮询异步同步状态、UTC、配置和会话列表：
 
-- `info` → `UWREC 1 log_limit=33550336`。精确校验型号、版本和记录区容量，不匹配就断开。
+- `info` → `UWREC 1 log_limit=33550336`（固件保留供手动终端或命令行工具查询，上位机连接阶段不再强制握手）。
 - `config` → `UWCONFIG 1 duration_s=600 autostart=0 surface_pa=101325 persisted=0`。
 - `config set <1..600> <0|1> <30000..200000>` 仅改 RAM；`config save` 保存并回读。
 - `status`、`sessions`、`start`、`stop`、`zero`、`dump <地址> <长度>`、`clear YES`。

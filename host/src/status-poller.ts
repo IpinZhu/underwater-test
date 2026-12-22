@@ -22,6 +22,7 @@ export function createStatusPoller(options: {
   }
   return {
     start() { if (!active) { active = true; schedule(); } },
+    trigger() { if (active) tick(); },
     stop,
     waitUntilIdle() { return inFlight ?? Promise.resolve(); },
   };

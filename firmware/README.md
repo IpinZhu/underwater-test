@@ -132,7 +132,7 @@ python -m unittest discover -s tests/python -v
 | IMU INT1             | PA0 / BMI088_INT1           |
 | I²C SCL/SDA         | PB6/PB7                     |
 | LIS2MDL DRDY         | PA8，当前通过状态寄存器轮询 |
-| USART1 TX/RX         | PA9/PA10，115200 8N1        |
+| USART1 TX/RX         | PA9/PA10，460800 8N1        |
 | 系统电压ADC          | PA3，100kΩ/100kΩ分压      |
 | SWD                  | PA13/PA14、NRST             |
 
@@ -207,7 +207,7 @@ python tools/dump_serial.py COM5 experiment.bin
 python tools/decode_log.py experiment.bin experiment.csv --density 997
 ```
 
-pyserial仅用于串口工具。CSV工具校验CRC，输出原始值及换算单位，保留bin文件；末尾`utc_ms`/`utc_iso`仅对已校时且时间有效的会话生成。115200波特率导出约20MB约需30分钟。`sessions` 列出已索引实验组（最多64组）；`clear YES` 自顶向下仅擦除已用日志区并保留最后4KiB已保存配置。
+pyserial仅用于串口工具。CSV工具校验CRC，输出原始值及换算单位，保留bin文件；末尾`utc_ms`/`utc_iso`仅对已校时且时间有效的会话生成。460800波特率导出约20MB约需8分钟。`sessions` 列出已索引实验组（最多64组）；`clear YES` 自顶向下仅擦除已用日志区并保留最后4KiB已保存配置。
 
 霍尔直接切电，软件无法延缓关机，未提交的页和RAM缓存可能丢失。恢复通过页头、长度、CRC和尾标记识别完整页，脏页剩余扇区不再使用。擦除中断电后，应备份可用数据再完整擦除。外部串口TX在板子关机时可能反向供电，应断开或隔离。
 

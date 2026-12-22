@@ -1,13 +1,17 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
-import { Compass, Pause, Play, Radio, RotateCcw, ZoomIn, ZoomOut } from 'lucide-vue-next';
-import { api, type DepthSeries } from './api';
+import { Compass, Crosshair, Pause, Play, Radio, RotateCcw, X, ZoomIn, ZoomOut } from 'lucide-vue-next';
+import { api, type DepthSeries, type LogLevel, type SensorSnapshot } from './api';
 import {
   LiveAttitudeTracker,
+  applyCalibrationToPose,
   bodyToNed,
+  calibrateStaticSnapshots,
+  computePoseCalibration,
   maxDepthInRange,
   resultTimeBounds,
   samplePoseAtTime,
+  type AttitudeCalibration,
   type DescentPose,
   type LivePose,
 } from './analysis/descent';
@@ -30,6 +34,8 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   liveError: [message: string];
+  applyGyroBias: [bias: Vec3];
+  log: [message: string, level: LogLevel];
 }>();
 
 const sourceMode = ref<'replay' | 'live'>('replay');
@@ -56,6 +62,15 @@ let liveToken = 0;
 let liveSamples = 0;
 let liveRateWindowStart = 0;
 
+// Attitude calibration state (SO(3) mounting level + optional yaw zero + static gyro bias)
+const attitudeCal = ref<AttitudeCalibration | null>(null);
+const zeroYawOnCal = ref(true);
+const calibrating = ref(false);
+const calProgress = ref(0);
+const calNotice = ref('');
+const calError = ref('');
+let calToken = 0;
+
 // Camera & display options
 const followDepth = ref(false);
 const showBodyAxes = ref(true);
@@ -74,7 +89,10 @@ const replayPose = computed<DescentPose | null>(() => {
   if (!props.result) return null;
   return samplePoseAtTime(props.result, props.depthSeries, currentTime.value);
 });
-const activePose = computed<DescentPose | null>(() => (sourceMode.value === 'live' ? livePose.value : replayPose.value));
+const rawActivePose = computed<DescentPose | null>(() => (sourceMode.value === 'live' ? livePose.value : replayPose.value));
+const activePose = computed<DescentPose | null>(() =>
+  rawActivePose.value ? applyCalibrationToPose(rawActivePose.value, attitudeCal.value) : null,
+);
 
 const peakDepth = computed(() => {
   if (sourceMode.value === 'live') {
@@ -93,14 +111,15 @@ const depthAvailable = computed(() => {
 });
 
 const statusTag = computed(() => {
+  if (calibrating.value) return `姿态校准中 ${Math.round(calProgress.value * 100)}%`;
   if (sourceMode.value === 'live') {
     if (!props.connected) return '未连接设备';
-    if (liveRunning.value) return '串口实时监测中';
-    return '联机就绪';
+    if (liveRunning.value) return attitudeCal.value ? '串口实时监测 · 已校准' : '串口实时监测中';
+    return attitudeCal.value ? '联机就绪 · 已校准' : '联机就绪';
   }
   if (!props.result) return '等待姿态分析';
   if (props.stale) return '上次结果（参数已改）';
-  return playing.value ? `回放中 ${speed.value}×` : '离线回放就绪';
+  return playing.value ? `回放中 ${speed.value}×` : attitudeCal.value ? '离线回放 · 已校准' : '离线回放就绪';
 });
 
 const fmt = (value: number | null | undefined, digits = 2) =>
@@ -168,6 +187,109 @@ function resetLiveTracker() {
   tracker.reset();
   livePose.value = null;
   liveError.value = '';
+}
+
+function tareCurrentPose() {
+  if (!rawActivePose.value) return;
+  calError.value = '';
+  const prevBias = attitudeCal.value?.gyroBias;
+  const cal = computePoseCalibration(
+    rawActivePose.value.q,
+    zeroYawOnCal.value,
+    'pose-tare',
+    0,
+    prevBias,
+  );
+  attitudeCal.value = cal;
+  const text = zeroYawOnCal.value
+    ? `已将当前姿态归零（安装倾角 φ ${cal.mountRollDeg.toFixed(1)}° / θ ${cal.mountPitchDeg.toFixed(1)}°，偏航偏移 ${cal.yawOffsetDeg.toFixed(1)}°）。`
+    : `已校平当前水平姿态（安装倾角 φ ${cal.mountRollDeg.toFixed(1)}° / θ ${cal.mountPitchDeg.toFixed(1)}°，保留航向）。`;
+  calNotice.value = text;
+  emit('log', text, 'success');
+}
+
+function clearAttitudeCalibration() {
+  attitudeCal.value = null;
+  calNotice.value = '';
+  calError.value = '';
+  emit('log', '已清除姿态校准，恢复原始融合姿态显示。', 'info');
+}
+
+async function runStaticCalibration() {
+  if (calibrating.value || !props.connected || props.deviceBusy) return;
+  const wasRunning = liveRunning.value;
+  stopReplay();
+  stopLive();
+  sourceMode.value = 'live';
+  calibrating.value = true;
+  calProgress.value = 0;
+  calError.value = '';
+  calNotice.value = '请水平静置设备，正在采集 20 帧静止传感器数据…';
+  const token = ++calToken;
+  const targetSamples = 20;
+  const snapshots: SensorSnapshot[] = [];
+  try {
+    for (let i = 0; i < targetSamples; i++) {
+      if (token !== calToken || !props.connected) return;
+      const started = performance.now();
+      const snap = await api.sensors();
+      if (token !== calToken || !props.connected) return;
+      snapshots.push(snap);
+      calProgress.value = (i + 1) / targetSamples;
+      if (i + 1 < targetSamples) {
+        const waitMs = Math.max(25, 80 - (performance.now() - started));
+        await new Promise(resolve => setTimeout(resolve, waitMs));
+      }
+    }
+    const cal = calibrateStaticSnapshots(snapshots, {
+      imuMap: [...props.imuMap] as AxisMap,
+      magMap: [...props.magMap] as AxisMap,
+      calibration: props.calibration,
+      useMagnetometer: useMagLive.value,
+      zeroYaw: zeroYawOnCal.value,
+    });
+    attitudeCal.value = cal;
+    const nextBias: Vec3 = cal.gyroBias ?? ([...props.gyroBias] as Vec3);
+    if (cal.gyroBias) emit('applyGyroBias', cal.gyroBias);
+    tracker.reset();
+    const lastSnap = snapshots[snapshots.length - 1];
+    livePose.value = tracker.update(lastSnap, performance.now(), {
+      imuMap: [...props.imuMap] as AxisMap,
+      magMap: [...props.magMap] as AxisMap,
+      calibration: props.calibration,
+      gyroBias: nextBias,
+      density: props.density,
+      surfacePaOverride: props.surfacePa,
+      useMagnetometer: useMagLive.value,
+    });
+    const biasText = cal.gyroBias
+      ? `，陀螺零偏 [${cal.gyroBias.map(v => v.toFixed(2)).join(', ')}] deg/s`
+      : '';
+    const text = `静止姿态校准完成（${cal.samples} 帧）：安装倾角 φ ${cal.mountRollDeg.toFixed(1)}° / θ ${cal.mountPitchDeg.toFixed(1)}°${cal.zeroYaw ? `，偏航偏移 ${cal.yawOffsetDeg.toFixed(1)}°` : '，保留航向'}${biasText}。`;
+    calNotice.value = text;
+    emit('log', text, 'success');
+    if (props.connected && !props.deviceBusy) {
+      liveError.value = '';
+      liveSamples = 0;
+      liveRateWindowStart = 0;
+      liveRunning.value = true;
+      const pollId = ++liveToken;
+      void pollLiveOnce(pollId);
+    }
+  } catch (err) {
+    if (token !== calToken) return;
+    const msg = err instanceof Error ? err.message : String(err);
+    calError.value = `姿态校准失败：${msg}`;
+    calNotice.value = '';
+    emit('log', calError.value, 'error');
+    if (wasRunning && props.connected && !props.deviceBusy) {
+      liveRunning.value = true;
+      const pollId = ++liveToken;
+      void pollLiveOnce(pollId);
+    }
+  } finally {
+    if (token === calToken) calibrating.value = false;
+  }
 }
 
 async function pollLiveOnce(token: number) {
@@ -695,12 +817,18 @@ watch(
 watch(
   () => props.connected,
   isConnected => {
-    if (!isConnected && liveRunning.value) stopLive();
+    if (!isConnected) {
+      if (liveRunning.value) stopLive();
+      if (calibrating.value) {
+        calToken++;
+        calibrating.value = false;
+      }
+    }
   },
 );
 
 watch(
-  [activePose, () => props.dark, () => props.depthSeries, followDepth, showBodyAxes, () => camera.azimuth, () => camera.pitch, () => camera.zoom, sourceMode],
+  [activePose, () => props.dark, () => props.depthSeries, followDepth, showBodyAxes, () => camera.azimuth, () => camera.pitch, () => camera.zoom, sourceMode, attitudeCal],
   () => renderScene(),
   { deep: true },
 );
@@ -723,6 +851,8 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  calToken++;
+  calibrating.value = false;
   stopReplay();
   stopLive();
   resizeObserver?.disconnect();
@@ -837,6 +967,12 @@ onUnmounted(() => {
         <button class="secondary" type="button" :disabled="!result" @click="resetReplay">
           <RotateCcw :size="15" />回到起点
         </button>
+        <button class="secondary" type="button" :disabled="!rawActivePose" title="以当前时间点姿态作为 0°/0° 参考（SO(3) 校平）" @click="tareCurrentPose">
+          <Crosshair :size="15" />当前姿态归零
+        </button>
+        <button v-if="attitudeCal" class="text-button" type="button" @click="clearAttitudeCalibration">
+          <X :size="14" />清除姿态校准
+        </button>
         <label class="descent-speed">
           <span>倍速</span>
           <select v-model.number="speed" :disabled="!result">
@@ -868,6 +1004,11 @@ onUnmounted(() => {
       <p v-else-if="result?.meta.simulated" class="descent-note">
         当前为模拟/合成数据演示（水密度 {{ density }} kg/m³），不代表真实设备实测深度或姿态。
       </p>
+      <div v-if="attitudeCal" class="descent-cal-banner">
+        <span>
+          已应用姿态校准（安装倾角 φ {{ fmt(attitudeCal.mountRollDeg, 1) }}° / θ {{ fmt(attitudeCal.mountPitchDeg, 1) }}°{{ attitudeCal.zeroYaw ? `，偏航偏移 ${fmt(attitudeCal.yawOffsetDeg, 1)}°` : '，保留航向' }}）— 仅影响 3D 回放展示，不修改分析 CSV。
+        </span>
+      </div>
     </div>
 
     <div v-else class="descent-controls">
@@ -875,19 +1016,48 @@ onUnmounted(() => {
         <button
           class="soft-button"
           type="button"
-          :disabled="!connected || deviceBusy"
+          :disabled="!connected || deviceBusy || calibrating"
           :title="!connected ? '请先在右侧连接设备' : deviceBusy ? '请等待当前设备操作完成' : ''"
           @click="toggleLive"
         >
           <Pause v-if="liveRunning" :size="16" /><Radio v-else :size="16" />{{ liveRunning ? '停止实时监测' : '开始实时监测' }}
         </button>
-        <button class="secondary" type="button" :disabled="!livePose" @click="resetLiveTracker">
+        <button
+          class="soft-button"
+          type="button"
+          :disabled="!connected || deviceBusy || calibrating"
+          title="水平静置设备约 2 秒，自动估计三轴陀螺零偏并校平安装倾角"
+          @click="runStaticCalibration"
+        >
+          <Crosshair :size="16" />{{ calibrating ? `正在校准 ${Math.round(calProgress * 100)}%…` : '静止姿态校准' }}
+        </button>
+        <button
+          class="secondary"
+          type="button"
+          :disabled="!rawActivePose || calibrating"
+          title="以当前融合姿态作为参考零位"
+          @click="tareCurrentPose"
+        >
+          当前姿态归零
+        </button>
+        <button class="secondary" type="button" :disabled="!livePose || calibrating" @click="resetLiveTracker">
           <RotateCcw :size="15" />重置融合姿态
         </button>
-        <label class="descent-check"><input v-model="useMagLive" type="checkbox" />融合地磁航向</label>
+        <button v-if="attitudeCal" class="text-button" type="button" :disabled="calibrating" @click="clearAttitudeCalibration">
+          <X :size="14" />清除校准
+        </button>
+        <label class="descent-check"><input v-model="useMagLive" type="checkbox" :disabled="calibrating" />融合地磁航向</label>
+        <label class="descent-check"><input v-model="zeroYawOnCal" type="checkbox" :disabled="calibrating" />校准同时归零偏航</label>
+      </div>
+      <div v-if="attitudeCal || calNotice || calError" class="descent-cal-banner" :class="{ error: !!calError }">
+        <span v-if="calError">{{ calError }}</span>
+        <span v-else-if="calNotice">{{ calNotice }}</span>
+        <span v-else-if="attitudeCal">
+          已应用姿态校准（安装倾角 φ {{ fmt(attitudeCal.mountRollDeg, 1) }}° / θ {{ fmt(attitudeCal.mountPitchDeg, 1) }}°{{ attitudeCal.zeroYaw ? `，偏航偏移 ${fmt(attitudeCal.yawOffsetDeg, 1)}°` : '，保留航向' }}{{ attitudeCal.gyroBias ? `，陀螺零偏 [${attitudeCal.gyroBias.map(v => fmt(v, 2)).join(', ')}] deg/s` : '' }}）— 仅校正显示与零偏，不修改设备或原始日志。
+        </span>
       </div>
       <p class="descent-note">
-        联机模式约 10 Hz 轮询设备 <code>sensors</code>（按当前固件 ±16 g / ±2000 deg/s / 0.15 µT、轴映射、水面基准 {{ surfacePa }} Pa 与水密度 {{ density }} kg/m³ 计算）。
+        联机模式约 10 Hz 轮询设备 <code>sensors</code>（按当前固件 ±16 g / ±2000 deg/s / 0.15 µT、轴映射、水面基准 {{ surfacePa }} Pa 与水密度 {{ density }} kg/m³ 计算）。若放置水平时偏斜，可水平静置点击“静止姿态校准”；若转动方向相反，请核对下方“2. 安装轴与坐标约定”。
       </p>
       <p v-if="liveError" class="descent-note descent-error" role="alert">{{ liveError }}</p>
       <ul v-else-if="livePose?.warnings.length" class="descent-warnings">

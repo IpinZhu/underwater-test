@@ -11,9 +11,6 @@ export interface DeviceSession {
   id: number; start: number; end: number; records: number; complete: boolean; utcMs: number | null;
 }
 export interface SessionList { sessions: DeviceSession[]; truncated: boolean }
-export interface Connection {
-  parameters: Parameters; status: DeviceStatus; timeStatus: TimeStatus; sessions: SessionList;
-}
 export interface ControlResult { message: string; status: DeviceStatus; parameters: Parameters }
 export interface Point { time: number; value: number }
 export interface Series { key: string; label: string; unit: string; points: Point[] }
@@ -48,7 +45,7 @@ export interface DownloadResult {
 export interface Progress { received: number; total: number }
 export const desktop = isTauri();
 export const MAX_LOG_BYTES = 32 * 1024 * 1024;
-// UWREC 1 handshake validates this log limit; the final 4 KiB stores configuration.
+// The final 4 KiB sector stores configuration; the remainder is the log area.
 export const LOG_CAPACITY_BYTES = MAX_LOG_BYTES - 4096;
 
 function requireDesktop(feature: string) {
@@ -79,9 +76,9 @@ export const api = {
     requireDesktop('串口扫描');
     return invoke('discover');
   },
-  async connect(port: string): Promise<Connection> {
+  async connect(port: string): Promise<void> {
     requireDesktop('串口连接');
-    return invoke('connect_device', { port });
+    return invoke<void>('connect_device', { port });
   },
   async disconnect(): Promise<void> {
     if (!desktop) return;

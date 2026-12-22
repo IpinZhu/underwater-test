@@ -34,6 +34,7 @@ watch(()=>props.density,async next=>{
 });
 function inform(text:string,failed=false,record=false,level?:LogLevel){message.value=text;error.value=failed;if(record||failed)emit('log',text,level??(failed?'error':'success'));}
 function cancel(){requestId++;worker?.terminate();worker=undefined;busy.value='';inform('分析已取消；原始日志和之前的结果未改变。',false,true,'warning');}
+function onApplyGyroBias(bias: Vec3){options.gyroBias=[...bias];}
 onUnmounted(()=>{requestId++;worker?.terminate();});
 function demo(){
   if(busy.value)cancel();mode.value='demo';selected.value=1;calibrationSession.value=1;calibration.value=null;options.from=20.1;options.to=29.9;calFrom.value=0;calTo.value=19.9;
@@ -115,7 +116,7 @@ const references=[{title:'ST DT0059：传感器椭球拟合校准',url:'https://
       <p class="analysis-description">按原始采样时间融合，输出频率只决定保留哪些姿态点。图表显示再降采样，CSV 保留所有选定输出点。</p>
     </section>
 
-    <DescentViewer :result="result" :depth-series="depthSeries" :dark="dark" :connected="connected" :device-busy="deviceBusy" :density="density" :surface-pa="surfacePa" :imu-map="(imuMap as unknown as AxisMap)" :mag-map="(magMap as unknown as AxisMap)" :calibration="calibration" :gyro-bias="(options.gyroBias as Vec3)" :stale="stale" @live-error="msg=>emit('log',msg,'error')"/>
+    <DescentViewer :result="result" :depth-series="depthSeries" :dark="dark" :connected="connected" :device-busy="deviceBusy" :density="density" :surface-pa="surfacePa" :imu-map="(imuMap as unknown as AxisMap)" :mag-map="(magMap as unknown as AxisMap)" :calibration="calibration" :gyro-bias="(options.gyroBias as Vec3)" :stale="stale" @live-error="msg=>emit('log',msg,'error')" @apply-gyro-bias="onApplyGyroBias" @log="(msg,level)=>emit('log',msg,level)"/>
 
     <section class="card analysis-card">
       <div class="analysis-heading"><div class="section-title"><strong>1. 地磁硬铁 / 软铁校准</strong><HelpTip id="analysis-mag-help" label="地磁校准">需要同一设备在相同安装与磁环境下充分三维旋转。普通下落实验通常不具备完整校准覆盖。椭球校正只确定形状与偏置，不能仅凭这些数据确定绝对磁场强度或安装旋转。</HelpTip></div><div class="button-row"><button class="secondary" :disabled="!!busy" @click="calFile?.click()"><Upload :size="16"/>导入校准 JSON</button><button class="secondary" :disabled="!calibration||!!busy" @click="exportCalibration"><Download :size="16"/>导出校准 JSON</button></div></div>

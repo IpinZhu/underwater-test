@@ -44,7 +44,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("port", help="e.g. COM5")
     ap.add_argument("output", type=Path, nargs="?")
-    ap.add_argument("--baud", type=int, default=115200)
+    ap.add_argument("--baud", type=int, default=460800)
     ap.add_argument("--address", type=lambda v: int(v, 0), default=0)
     ap.add_argument("--length", type=lambda v: int(v, 0))
     ap.add_argument("--sessions", action="store_true", help="List recorded sessions on device and exit.")
