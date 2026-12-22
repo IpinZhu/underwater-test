@@ -5,7 +5,7 @@
 ## 目录边界
 
 - hardware/为KiCad原理图、PCB、本地符号及封装库。具体连接以当前工程为准，hardware/README.md包含早期设计内容。
-- host/是基于Host框架独立建立的Tauri/Vue上位机；zjc-device处理设备协议与会话，zjc-log处理原始页及CSV，host-transport保持通用。不要改动外部框架源目录。模拟器不能替代串口实机验收。
+- host/是基于Host框架独立建立的Tauri/Vue上位机；zjc-device处理设备协议与会话，zjc-log处理原始页及CSV，host-transport保持通用。仅保留USB转串口直连（无模拟器）；回环单测不能替代串口实机验收。不要改动外部框架源目录。
 - firmware/app/放C++应用入口、对象装配、配置和实验流程。
 - firmware/components/按功能放独立组件。驱动依赖ports/core，不直接引用STM32 HAL。
 - firmware/platform/stm32/实现HAL适配和生成初始化接入。

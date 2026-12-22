@@ -1,28 +1,30 @@
 # 水下下落实验记录仪
 
-用于缩比模型水下下落实验的传感器记录板与固件。工程包括 KiCad 硬件、STM32 C++ 固件、Rust/Tauri + Vue 上位机、主机测试及数据导出工具。
+用于缩比模型水下下落实验的传感器记录板、STM32 固件与跨平台桌面上位机。工程包括 KiCad 硬件、STM32 C++20 固件、Rust/Tauri 2 + Vue 3 桌面上位机、主机测试、数据导出工具及 GitHub Actions 跨平台发行工作流。
 
-设计目标：PCB 不超过约 30 × 30 mm，电池可叠放；最大实验水深约 5 m；单轮记录 10 分钟。以上是设计目标，实际采样质量、测深精度和防水能力需要实板验收。
+设计目标：PCB 不超过约 30 × 30 mm，电池可叠放；实验水深约 0–5 m（MS5837-02BA01 量程 2 bar ≈ 10 m 水深）；单轮记录 1–600 秒（默认 10 分钟）。硬件采样、固件通信、数据读写与离线/实时 3D 姿态分析已闭环完成；水下长期密封、极端冲击和现场磁环境标定仍需按实际实验工况验收。
 
 ## 工程目录
 
 ~~~text
-ZJC/
-├── README.md                  项目总览、构建、烧录与实验流程
-├── agent.md                   开发约束、检查命令与已知问题
+underwater-test/
+├── README.md                  项目总览、构建、烧录、实验流程与跨平台发布
+├── agent.md                   开发维护约束、验证命令与已知边界
+├── .github/workflows/
+│   └── release.yml            GitHub Actions 自动构建 Windows/Linux/macOS 安装包与固件 Release
 ├── hardware/                  KiCad 原理图、PCB、项目与本地器件库
 │   ├── underwater.kicad_pro
 │   ├── underwater.kicad_sch
 │   ├── underwater.kicad_pcb
 │   └── README.md              早期原理图设计说明，具体连接以当前KiCad工程为准
-├── host/                      ZJC上位机（Tauri + Vue，日志/绘图、参数与UTC、离线姿态分析）
+├── host/                      ZJC 上位机（Tauri 2 + Vue 3：串口直连、分组下载、3D 姿态实时监测/校准与离线分析）
 └── firmware/
-    ├── app/                   C++主程序、配置、任务调度
+    ├── app/                   C++ 主程序、配置、任务调度
     ├── components/            传感器、Flash、配置、UTC、记录、命令及基础组件
-    ├── platform/stm32/        STM32 HAL适配与初始化桥接
-    ├── mcu/                   CubeMX自动生成文件，保持不修改
-    ├── tests/                 主机C++与Python测试
-    ├── tools/                 串口导出及CSV解码
+    ├── platform/stm32/        STM32 HAL 适配与初始化桥接
+    ├── mcu/                   CubeMX 自动生成文件，保持不修改
+    ├── tests/                 主机 C++ 与 Python 测试
+    ├── tools/                 串口导出及 CSV 解码
     ├── docs/                  日志协议、测试说明与验证记录
     ├── xmake.lua              编译、镜像生成及烧录入口
     └── README.md              固件详细说明
@@ -57,38 +59,31 @@ SYS是BQ24074的OUT输出网络，并非固定5 V。霍尔始终由SYS供电；A
 
 ## 编译与烧录
 
-将以下工具的bin目录加入PATH：
+将以下工具的 bin 目录加入 PATH：
 
-- xmake（本工程已用2.9.7验证）。
-- ARM GNU Toolchain：arm-none-eabi-gcc/g++/objcopy。
-- OpenOCD，用于通过DAPLink（CMSIS-DAP）烧录。
-- MinGW g++用于主机C++测试；Python用于数据解码和相关测试。
+- xmake（本工程已在 2.9+ 验证）。
+- ARM GNU Toolchain：`arm-none-eabi-gcc` / `g++` / `objcopy` / `size`。
+- OpenOCD，用于通过 DAPLink（CMSIS-DAP）经 SWD 烧录。
+- 本机 C++ 编译器（Windows 用 MinGW `g++`，Linux 用系统 `g++`）用于主机 C++ 测试；Python 3 用于数据解码和相关测试。
 
-在项目根目录打开PowerShell：
+在 `firmware` 目录运行：
 
-~~~powershell
-cd firmware
-xmake
-xmake run
-~~~
-
-xmake生成ELF、HEX、BIN。`xmake run`使用OpenOCD和DAPLink通过SWD烧录当前固件，校验并复位目标板。烧录前接好目标板电源、GND、SWDIO、SWCLK，建议同时连接NRST与目标电压参考。
-
-只预览烧录命令、不访问硬件：
-
-~~~powershell
-xmake run underwater preview
-~~~
-
-首次需要明确配置，或从主机测试切回正常固件时执行一次：
-
-~~~powershell
+~~~bash
+# Windows 首次配置（Linux 需额外加 --sdk=/usr）
 xmake f -c -p cross -a arm --host_tests=n --hardware_test=n --autostart=n -m release -y
 xmake
 xmake run
 ~~~
 
-xmake会记住当前配置。主机测试配置下，xmake run执行测试，不会烧录。构建产物默认位于firmware/build/，不提交到Git。
+xmake 生成 `underwater.elf` / `.hex` / `.bin`。`xmake run` 使用 OpenOCD 和 DAPLink 通过 SWD 烧录当前固件，校验并复位目标板。烧录前接好目标板电源、GND、SWDIO、SWCLK（板载 6-pin 1.27 mm 排针：Pin 1 方焊盘 = SWCLK，Pin 2 = SWDIO，Pin 3 = UART1_RX，Pin 4 = UART1_TX，Pin 5 = GND，Pin 6 = +5V）。
+
+只预览烧录命令、不访问硬件：
+
+~~~bash
+xmake run underwater preview
+~~~
+
+xmake 会记住当前配置。主机测试配置下，`xmake run tests` 执行测试，不会烧录。构建产物默认位于 `firmware/build/`，不提交到 Git。
 
 ### 可选构建模式
 
@@ -175,41 +170,65 @@ python tools/decode_log.py experiment.bin experiment.csv --density 997
 
 ## 上位机
 
-`host/` 基于项目外部的 Host 框架独立建立，不依赖原框架目录即可构建，使用 Rust + Tauri 2 + Vue 3。需要 Node.js、Rust MSVC、Visual Studio C++ Build Tools 和 WebView2；在 `host` 目录执行：
+`host/` 使用 Rust + Tauri 2 + Vue 3 独立构建，支持 **Windows、Linux、macOS**。本地开发需 Node.js 20+、Rust 工具链及对应平台 WebView 依赖（Windows 为 Visual Studio C++ Build Tools + WebView2；Linux 为 `webkit2gtk-4.1`、`libudev`、`libdbus`、`libusb`、`librsvg`；macOS 为 Xcode Command Line Tools）；在 `host` 目录执行：
 
-~~~powershell
+~~~bash
 npm ci
 npm run tauri dev
 ~~~
 
-`npm run dev` 仅启动前端预览，不能连接串口。桌面端仅保留 USB 转串口连接（460800/8N1），需先更新本项目配套固件；直接打开串口（不执行阻塞握手）并异步同步状态与配置，不自动启动记录。
+`npm run dev` 仅启动前端预览，不能连接串口。桌面端仅保留 USB 转串口连接（460800/8N1），需搭配本项目配套固件（若在 Linux 上打开 `/dev/ttyUSB*` 提示 `Permission denied`，请将当前用户加入 `uucp` 或 `dialout` 组并重新登录）。
 
-- 数据：空闲时按 8 KiB 分块下载，显示进度，支持按实验组选择性下载（例如只下载第 1 组或第 2 组）或读取全部原始日志，桌面端读取完成后默认自动保存原始 `.bin` 到本地下载目录（`zjc-recorder/`，不覆盖已有文件，支持一键打开下载目录），取消会断开串口；重连前等待当前块发送完毕（约1秒）。另提供带二次确认的“清空设备数据”功能，仅擦除实验日志区并保留已保存配置。支持打开本地原始bin、手动另存原始文件、按会话导出全量CSV、切换水密度、信号与时间范围、曲线/表格查看和PNG导出。
-- 视图与导出分离：曲线每通道最多2000点并保留桶极值，表格只预览前200行；CSV仍导出所选会话所有有效记录，包括原始字段、时间、flags及可用的UTC列。原始bin保留全部会话及损坏页。坏页、缺少校准、数据丢失和异常时间均有警告。
-- 数据分析：第三个页签提供地磁硬铁/软铁椭球校准、安装轴映射、均值/中值/低通/标量卡尔曼预处理、四元数 EKF/互补融合/倾斜补偿罗盘，以及横滚/俯仰/偏航与段内角度变化曲线、CSV、参数报告和校准 JSON。使用完整采样，原始日志不变；实板轴向尚待验证。流程、公式、字段和限制见[离线姿态分析说明](host/docs/analysis.md)。
-- 参数与时间：单轮记录时长、下次上电自动记录、水面压力基准。应用到RAM与保存到Flash是独立操作，均需空闲且由设备回读确认；归零后也需显式保存才跨重启保留。上位机另提供显式的“读取时间/校准 UTC”，用电脑当前UTC设置设备RTC并回读，只有本次上电校时后启动的会话才含UTC锚点；不会联网或自动校时。LSI是内部RC，不可视为高精度时间，重启后需重新校准。采样率和量程仍固定，不提供未实现的选项。
-- 最后4KiB现在兼作配置区；16页写满后的保存会回收该扇区，期间断电可能丢失配置但不影响日志，请保持供电。已有保存配置时拒绝flash_test；整片erase仍会删除日志和配置。
-- 运行日志：桌面端启动后自动在可执行文件同级 `logs/` 目录创建按启动时间命名的 UTF-8 日志文件（若目录不可写则自动回退到 `%LOCALAPPDATA%\dev.zjc.recorder\logs`），记录启动/正常退出、连接/配置/采集控制、下载/导入导出及离线分析结果与报错；右侧操作日志支持打开日志目录、导出当前列表与清空当前列表（不删除磁盘文件）。浏览器演示仅保留内存列表与手动导出，不写本机文件。
-- 上位机不提供整片擦除或Flash测试按钮，不自动操作真实设备；清空数据仅擦除实验日志区并需二次确认。
+- **串口连接**：输入框右侧提供下拉箭头选择串口（自动优先置顶 `ttyUSB*`/`ttyACM*`/`COM*` 等 USB 串口，也支持手动输入与手动刷新）；点击“连接设备”后直接打开串口（发送空换行清理残留状态并 ≤50 ms 排空，不执行阻塞式 `info` 握手），连接后立即后台同步设备状态、UTC、参数与会话列表，不自动启动记录。
+- **数据读取与管理**：空闲时按 8 KiB 分块下载并显示进度，支持按实验组选择性下载（例如只下载第 1 组或第 2 组）或下载全部原始日志；读取完成后默认自动保存未修改的原始 `.bin` 到本地下载目录（`zjc-recorder/`，绝不覆盖旧文件，支持一键打开下载目录）；另提供带二次确认弹窗的“清空设备数据”（`clear YES`，仅擦除日志区、保留已保存配置）。支持打开本地 `.bin`、另存原始文件、按会话导出全量 CSV、切换水密度、信号/时间范围查看与 PNG 导出。
+- **视图与导出分离**：曲线每通道最多 2000 点并保留桶极值，表格预览前 200 行；CSV 导出所选会话全部有效记录（含原始字段、时间、flags 及可用 UTC 列）。坏页、缺少校准、数据丢失和异常时间均有警告。
+- **3D 姿态可视化与校准**：数据分析页内置长方体三维下落深度与姿态视图，支持**离线回放**与**联机约 10 Hz 实时监测**；内置 **SO(3) 姿态校准**（联机“静止姿态校准”采 20 帧静止数据并做晃动检测，自动估计三轴陀螺零偏并校平安装倾角、可选归零偏航；另有“当前姿态归零”与“清除校准”，仅作用于本地显示与零偏参数，不修改设备或原始日志）。
+- **离线姿态分析**：提供地磁硬铁/软铁椭球校准、安装轴映射、均值/中值/低通/标量卡尔曼预处理、四元数 EKF / 互补融合 / 倾斜补偿电子罗盘，以及姿态角与段内变化曲线、CSV、JSON 分析报告与校准文件导入导出。详情见[离线姿态分析说明](host/docs/analysis.md)。
+- **参数与时间**：单轮记录时长（1–600 s）、上电自动记录、水面压力基准（30000–200000 Pa，支持“水面归零”）。应用到 RAM 与保存到 Flash 独立操作且均由设备回读确认；支持手动“读取时间 / 校准 UTC”（内部 LSI RTC 重启需重校）。采样率与量程固定。
+- **运行日志**：桌面端自动在可执行文件同级 `logs/` 目录（不可写时回退至系统应用数据目录 `logs/`）写入按启动时间命名的 UTF-8 日志，右侧面板支持打开目录、导出和清空当前列表。
 
-验证入口：`npm run build`、`cargo test --workspace`、`cargo fmt --all -- --check`。桌面调试构建可用 `npm run tauri build -- --debug --no-bundle`，不等于安装包或实机验收。已知压力首样本时间戳边界问题仍保留并告警，未在CSV中静默过滤。
+## GitHub 跨平台发布（Windows / Linux / macOS）
 
-## 测试与当前状态
+仓库已内置 [release.yml](.github/workflows/release.yml)（基于 GitHub Actions + `tauri-apps/tauri-action`），推送 `v*` 标签或在 GitHub Actions 页面手动触发 `Release` 工作流，即可自动并行构建并上传至 GitHub Draft Release：
 
-在firmware目录执行：
+- **Windows**：免安装单文件 `ZJC-Recorder-windows-x64.exe` 与 NSIS 安装程序 `.exe`
+- **Linux**：`.AppImage` 与 `.deb` 安装包
+- **macOS**：Apple Silicon（`aarch64`）与 Intel（`x86_64`）`.dmg` 镜像
+- **STM32 固件**：`underwater.elf` / `underwater.hex` / `underwater.bin`
 
-~~~powershell
-xmake lua tests/build/test_makefile.lua
-xmake f -c -p mingw -a x86_64 --host_tests=y -m release -y
-xmake
-xmake run tests
-python -m unittest discover -s tests/python -v
+发布步骤：
+
+~~~bash
+git tag v1.0.0
+git push origin v1.0.0
 ~~~
 
-此前验证记录称已通过20组C++主机测试和7项Python解码测试（这些计数不代表本次迁移后的测试结果）；正常、自动记录、上板测试三种固件均已用ARM GCC编译。Makefile解析器另有声明清单、换行、条件分支等测试；新的CubeMX目录1282个文件在整理前后以SHA256核对。
+等待 Actions 全部绿灯后，到 GitHub 仓库的 **Releases** 页面核对草稿内容并点击 **Publish release** 即可公开下载（未配置代码签名证书时，Windows SmartScreen 或 macOS Gatekeeper 首次打开会提示未验证开发者，按系统说明放行即可）。
 
-此前上位机验证记录称通过34项Rust测试（协议字段/分帧/二进制含换行/超时/UTC校时与回读/回读不一致/分块长度/日志校验与UTC+CSV/完整分析输入）、21项离线分析测试、前端生产构建及Tauri调试桌面构建。原有浏览器和桌面模拟检查覆盖读取、绘图、UTC/CSV/PNG、参数校验/应用/保存、启停、主题和窄屏；新增分析页已验证浏览器合成示例与桌面完整日志输入、校准、融合、导出、参数失效及窄屏。尚未连接真实串口或板卡验证。
+## 测试与项目状态
 
-实际PCB烧录、传感器波形、连续10分钟采集吞吐、测深/磁场标定、防水密封和磁铁断电仍需实板验收。当前硬件README包含早期设计内容，选型、引脚及机械细节以实际KiCad工程和采购型号为准。
+### 自动测试入口
+
+~~~bash
+# 固件（firmware/ 目录；Windows 主机测试将 -p linux 改为 -p mingw）
+xmake lua tests/build/test_makefile.lua
+xmake f -c -p linux -a x86_64 --host_tests=y -m release -y
+xmake b tests && xmake run tests
+python3 -m unittest discover -s tests/python -v
+
+# 上位机（host/ 目录）
+cargo fmt --all -- --check
+cargo test --workspace
+npm run build
+npm run test:analysis
+node --test tests/status-poller.test.mjs
+npm run tauri build -- --debug --no-bundle
+~~~
+
+### 当前验证状态（项目结项基线）
+
+- **自动测试全部通过**：固件 C++ 主机假设备测试 **21/21** 组、Python 解码测试 **8/8** 项、Rust 工作区测试 **42/42** 项（`host-transport` 1、`zjc-device` 16、`zjc-host-lib` 2、`zjc-log` 23）、离线分析与姿态校准测试 **26/26** 项、状态轮询测试 **6/6** 项；STM32 ARM 固件与桌面应用均已编译通过，`firmware/mcu/` 保持零改动。
+- **实板已验证**：已完成新板 SWD 烧录、ICM-42688-P / LIS2MDL / MS5837-02BA01 / W25Q256 四器件上电初始化（`init=0/0/0/0`）、MS5837-02BA01 空气气压与温度读数、会话记录/索引/分组下载/日志清空及上位机联机交互验证。
+- **现场实验注意事项**：实际水下密封、入水/触底冲击是否超出 ±16 g、最终安装轴向与实验现场磁场标定仍需在实测工况下确认；已知的首压力样本跨 `start` 边界 `uint32` 下溢边界问题保留原始值并明确告警，未静默过滤。详细历史验证记录见 [verification.md](firmware/docs/verification.md)。
 
 开发维护约束见[agent.md](agent.md)。

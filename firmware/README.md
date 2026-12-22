@@ -13,9 +13,9 @@ xmake
 xmake run
 ```
 
-第一次配置或从主机测试切回固件：
+第一次配置或从主机测试切回固件（Linux 需额外指定 `--sdk=/usr`）：
 
-```powershell
+```bash
 xmake f -c -p cross -a arm --host_tests=n --hardware_test=n --autostart=n -m release -y
 xmake
 ```

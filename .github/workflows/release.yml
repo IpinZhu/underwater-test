@@ -1,0 +1,151 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v1.0.0)'
+        required: true
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-host:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-latest
+            args: '--bundles nsis'
+          - platform: ubuntu-22.04
+            args: '--bundles deb,appimage'
+          - platform: macos-latest
+            rust_target: aarch64-apple-darwin
+            args: '--target aarch64-apple-darwin --bundles dmg'
+          - platform: macos-latest
+            rust_target: x86_64-apple-darwin
+            args: '--target x86_64-apple-darwin --bundles dmg'
+
+    runs-on: ${{ matrix.platform }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: host/package-lock.json
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: host -> target
+
+      - name: Install Linux system dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            libudev-dev \
+            libdbus-1-dev \
+            libusb-1.0-0-dev \
+            pkg-config
+
+      - name: Install frontend dependencies
+        working-directory: host
+        run: npm ci
+
+      - name: Run unit tests
+        working-directory: host
+        run: |
+          npm run test:analysis
+          node --test tests/status-poller.test.mjs
+          cargo test --workspace
+
+      - name: Build and upload Tauri desktop installers
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: host
+          tagName: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          releaseName: 'ZJC Underwater Recorder ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}'
+          releaseBody: |
+            ## 安装包说明
+            - **Windows**：下载免安装单文件 `ZJC-Recorder-windows-x64.exe`（双击直接运行），或下载 `*-setup.exe` 安装程序。
+            - **Linux**：下载 `.AppImage`（赋予执行权限后直接运行）或 `.deb` 安装包；使用 USB 转串口需将当前用户加入 `uucp`（Arch/CachyOS）或 `dialout`（Ubuntu/Debian）组。
+            - **macOS**：Apple Silicon（M 系列）下载 `aarch64` `.dmg`，Intel Mac 下载 `x64` `.dmg`（未签名应用首次打开需在“系统设置 → 隐私与安全性”中允许，或执行 `xattr -cr "/Applications/ZJC Recorder.app"`）。
+            - **STM32 固件**：`underwater.elf` / `.hex` / `.bin`（默认 460800 8N1、MS5837-02BA01、ICM-42688-P）。
+          releaseDraft: true
+          prerelease: false
+          args: ${{ matrix.args }}
+
+      - name: Upload Windows portable single-file exe
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          Copy-Item host/target/release/zjc-host.exe ZJC-Recorder-windows-x64.exe
+          gh release upload "$env:RELEASE_TAG" ZJC-Recorder-windows-x64.exe --clobber
+
+  build-firmware:
+    needs: build-host
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install ARM GCC and xmake
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-arm-none-eabi binutils-arm-none-eabi python3
+          curl -fsSL https://xmake.io/shget.text | bash
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Run firmware host and Python tests
+        working-directory: firmware
+        run: |
+          xmake lua tests/build/test_makefile.lua
+          xmake f -c -p linux -a x86_64 --host_tests=y -m release -y
+          xmake b tests
+          xmake run tests
+          python3 -m unittest discover -s tests/python -v
+
+      - name: Build STM32 release firmware
+        working-directory: firmware
+        run: |
+          xmake f -c -p cross -a arm --sdk=/usr --host_tests=n --hardware_test=n --autostart=n -m release -y
+          xmake b underwater
+          arm-none-eabi-size build/cross/arm/release/underwater.elf
+
+      - name: Upload firmware images to draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          gh release upload "$RELEASE_TAG" \
+            firmware/build/cross/arm/release/underwater.elf \
+            firmware/build/cross/arm/release/underwater.hex \
+            firmware/build/cross/arm/release/underwater.bin \
+            --clobber
